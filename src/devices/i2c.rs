@@ -8,11 +8,12 @@
 //! RELOAD sets TCR for a new NBYTES, AUTOEND sends a STOP, else TC waits for
 //! a repeated START or a STOP from CR2. BUSY lasts from the START to the
 //! STOP; ICR clears the flags; clearing PE resets the transfer and the
-//! flags. The interrupt lines: events (TXIS, RXNE, NACKF, STOPF, TC, TCR)
-//! and errors (none raised).
+//! flags. TXDMAEN and RXDMAEN ask the DMA for the bytes to write (TXIS) and
+//! for those read (RXNE). The interrupt lines: events (TXIS, RXNE, NACKF,
+//! STOPF, TC, TCR) and errors (none raised).
 //!
 //! Not modelled: the bus timing (TIMINGR is kept), slave mode, 10-bit
-//! addresses, SMBus, the DMA requests, arbitration and bus errors.
+//! addresses, SMBus, arbitration and bus errors.
 
 use super::regfile::{sub_read, sub_write};
 
@@ -34,6 +35,8 @@ const RXIE: u32 = 1 << 2;
 const NACKIE: u32 = 1 << 4;
 const STOPIE: u32 = 1 << 5;
 const TCIE: u32 = 1 << 6;
+const TXDMAEN: u32 = 1 << 14;
+const RXDMAEN: u32 = 1 << 15;
 // CR2
 const RD_WRN: u32 = 1 << 10;
 const START: u32 = 1 << 13;
@@ -106,6 +109,16 @@ impl I2c {
 
     fn nbytes(&self) -> u32 {
         (self.cr2 >> 16) & 0xFF
+    }
+
+    /// Whether the DMA is asked for a byte to transmit (TXDMAEN, TXIS), or
+    /// to read one (RXDMAEN, RXNE).
+    pub fn tx_request(&self) -> bool {
+        self.cr1 & TXDMAEN != 0 && self.flags & TXIS != 0
+    }
+
+    pub fn rx_request(&self) -> bool {
+        self.cr1 & RXDMAEN != 0 && self.flags & RXNE != 0
     }
 
     /// The event interrupt line.

@@ -16,11 +16,12 @@
 //! time after the last frame, RTOF (RTOEN) RTOR bit times after it. RQR's
 //! RXFRQ drops the received data, TXFRQ the TX FIFO; ICR clears the flags;
 //! clearing UE stops everything and resets the flags. TEACK and REACK follow
-//! TE and RE.
+//! TE and RE. DMAT and DMAR ask the DMA for the frames to send (TXE) and
+//! for those received (RXNE).
 //!
-//! Not modelled: the DMA requests, synchronous, smartcard, IrDA, LIN and
-//! RS-485 modes, hardware flow control, the FIFO thresholds, auto baud rate,
-//! wakeup from Stop, framing and noise errors (frames arrive whole).
+//! Not modelled: synchronous, smartcard, IrDA, LIN and RS-485 modes,
+//! hardware flow control, the FIFO thresholds, auto baud rate, wakeup from
+//! Stop, framing and noise errors (frames arrive whole).
 
 use std::collections::VecDeque;
 
@@ -61,6 +62,8 @@ const TXFEIE: u32 = 1 << 30;
 const RTOEN: u32 = 1 << 23;
 // CR3
 const EIE: u32 = 1 << 0;
+const DMAR: u32 = 1 << 6;
+const DMAT: u32 = 1 << 7;
 const HDSEL: u32 = 1 << 3;
 const OVRDIS: u32 = 1 << 12;
 // ISR
@@ -218,6 +221,16 @@ impl Usart {
 
     fn depth(&self) -> usize {
         if self.cr1 & FIFOEN != 0 { FIFO } else { 1 }
+    }
+
+    /// Whether the DMA is asked for a frame to transmit (DMAT, TXE), or to
+    /// read one (DMAR, RXNE).
+    pub fn tx_request(&self) -> bool {
+        self.cr3 & DMAT != 0 && self.enabled(TE) && self.tx.len() < self.depth()
+    }
+
+    pub fn rx_request(&self) -> bool {
+        self.cr3 & DMAR != 0 && !self.rx.is_empty()
     }
 
     fn enabled(&self, bit: u32) -> bool {

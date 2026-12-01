@@ -5,6 +5,7 @@
 //! first access to each is reported in [`Peripherals::log`], with the PC
 //! that made it.
 
+pub mod dma;
 pub mod dsi;
 pub mod eth;
 pub mod exti;
@@ -26,6 +27,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use dma::{Dma, DmaItem, DmaMux};
 use dsi::Dsi;
 use eth::Eth;
 use exti::Exti;
@@ -110,6 +112,9 @@ const SPIS: [(u32, usize, u16); 6] = [
     (0x5800_1400, 8, 86),  // SPI6
 ];
 
+const DMA1_BASE: u32 = 0x4002_0000;
+const DMA2_BASE: u32 = 0x4002_0400;
+const DMAMUX1_BASE: u32 = 0x4002_0800;
 const DSI_BASE: u32 = 0x5000_0000;
 const LTDC_BASE: u32 = 0x5000_1000;
 const ETH_BASE: u32 = 0x4002_8000;
@@ -168,6 +173,11 @@ pub struct Peripherals {
     pub i2cs: Vec<I2c>,
     /// SPI1 to SPI6, indexed from 0: see [`Peripherals::spi`].
     pub spis: Vec<Spi>,
+    /// DMA1 and DMA2.
+    pub dma: [Dma; 2],
+    pub dmamux: DmaMux,
+    /// The DMA stream served last.
+    dma_turn: usize,
     /// The other blocks of 1 KB, by base address.
     pub other: BTreeMap<u32, RegFile>,
     /// First accesses to registers not modelled, and the traced accesses.
@@ -206,6 +216,9 @@ impl Peripherals {
             usarts: USARTS.iter().map(|_| Usart::new()).collect(),
             i2cs: I2CS.iter().map(|_| I2c::new()).collect(),
             spis: SPIS.iter().map(|&(_, fifo, _)| Spi::new(fifo)).collect(),
+            dma: [Dma::new(), Dma::new()],
+            dmamux: DmaMux::new(),
+            dma_turn: 15,
             other: BTreeMap::new(),
             log: Vec::new(),
             trace: None,
@@ -306,6 +319,13 @@ impl Peripherals {
                 .filter(|(u, _)| u.irq())
                 .map(|(_, &(_, _, irq))| irq),
         );
+        for (controller, dma) in self.dma.iter().enumerate() {
+            for (stream, high) in dma.irqs().into_iter().enumerate() {
+                if high {
+                    lines.push(dma::IRQS[controller][stream]);
+                }
+            }
+        }
         lines.extend(
             self.spis
                 .iter()
@@ -381,6 +401,66 @@ impl Peripherals {
     /// USART or UART `n` (1 to 8).
     pub fn usart(&mut self, n: usize) -> &mut Usart {
         &mut self.usarts[n - 1]
+    }
+
+    /// Whether DMAMUX1 request `id` is up.
+    fn dma_request(&self, id: u32) -> bool {
+        let usart = |n: usize, tx: bool| {
+            let u = &self.usarts[n - 1];
+            if tx { u.tx_request() } else { u.rx_request() }
+        };
+        let spi = |n: usize, tx: bool| {
+            let s = &self.spis[n - 1];
+            if tx { s.tx_request() } else { s.rx_request() }
+        };
+        let i2c = |n: usize, tx: bool| {
+            let i = &self.i2cs[n - 1];
+            if tx { i.tx_request() } else { i.rx_request() }
+        };
+        let tx = id.is_multiple_of(2);
+        match id {
+            33..=36 => i2c(1 + (id as usize - 33) / 2, tx),
+            37..=40 => spi(1 + (id as usize - 37) / 2, tx),
+            41..=46 => usart(1 + (id as usize - 41) / 2, tx),
+            61 | 62 => spi(3, tx),
+            63..=66 => usart(4 + (id as usize - 63) / 2, tx),
+            71 | 72 => usart(6, tx),
+            73 | 74 => i2c(3, tx),
+            79..=82 => usart(7 + (id as usize - 79) / 2, tx),
+            83..=86 => spi(4 + (id as usize - 83) / 2, tx),
+            _ => false,
+        }
+    }
+
+    /// The next data item a DMA stream can move: enabled, with items left
+    /// and its request up (memory to memory needs none). Streams take turns.
+    pub(crate) fn dma_next(&mut self) -> Option<DmaItem> {
+        for turn in 1..=16 {
+            let stream = (self.dma_turn + turn) % 16;
+            let (controller, index) = (stream / 8, stream % 8);
+            let Some((_, needs_request)) = self.dma[controller].active().find(|&(i, _)| i == index)
+            else {
+                continue;
+            };
+            if needs_request && !self.dma_request(self.dmamux.request(stream)) {
+                continue;
+            }
+            self.dma_turn = stream;
+            let item = self.dma[controller].item(index, controller);
+            // DMA1 and DMA2 do not reach the TCMs
+            let tcm = |a: u32| a < 0x0001_0000 || (0x2000_0000..0x2002_0000).contains(&a);
+            if tcm(item.source) || tcm(item.destination) {
+                self.dma[controller].moved(index, false);
+                continue;
+            }
+            return Some(item);
+        }
+        None
+    }
+
+    /// The item a DMA stream moved, or failed to.
+    pub(crate) fn dma_moved(&mut self, item: DmaItem, ok: bool) {
+        self.dma[item.stream / 8].moved(item.stream % 8, ok);
     }
 
     /// SPI `n` (1 to 6).
@@ -467,6 +547,11 @@ impl Peripherals {
             return Some(self.spis[i].read(address & 0x3FF, size));
         }
         Some(match address {
+            a if (DMA1_BASE..DMA2_BASE).contains(&a) => self.dma[0].read(a - DMA1_BASE, size),
+            a if (DMA2_BASE..DMAMUX1_BASE).contains(&a) => self.dma[1].read(a - DMA2_BASE, size),
+            a if (DMAMUX1_BASE..DMAMUX1_BASE + 0x400).contains(&a) => {
+                self.dmamux.read(a - DMAMUX1_BASE, size)
+            }
             a if (DSI_BASE..DSI_BASE + 0x1000).contains(&a) => self.dsi.read(a - DSI_BASE, size),
             a if (LTDC_BASE..LTDC_BASE + 0x1000).contains(&a) => {
                 self.ltdc.read(a - LTDC_BASE, size, now)
@@ -539,6 +624,15 @@ impl Peripherals {
             return true;
         }
         match address {
+            a if (DMA1_BASE..DMA2_BASE).contains(&a) => {
+                self.dma[0].write(a - DMA1_BASE, size, value)
+            }
+            a if (DMA2_BASE..DMAMUX1_BASE).contains(&a) => {
+                self.dma[1].write(a - DMA2_BASE, size, value)
+            }
+            a if (DMAMUX1_BASE..DMAMUX1_BASE + 0x400).contains(&a) => {
+                self.dmamux.write(a - DMAMUX1_BASE, size, value)
+            }
             a if (DSI_BASE..DSI_BASE + 0x1000).contains(&a) => {
                 self.dsi.write(a - DSI_BASE, size, value)
             }

@@ -40,6 +40,8 @@ use crate::devices::{Clock, Peripherals};
 
 /// Instructions between two looks at the peripherals.
 const SLICE: u32 = 256;
+/// Data items the DMA moves at most between two slices of instructions.
+const DMA_ITEMS: usize = 1 << 20;
 /// CPU cycles per count of SysTick's external clock (CLKSOURCE = 0).
 const SYSTICK_DIVIDER: u64 = 8;
 /// Calls of a host function the core runs first, to measure its cycles (the
@@ -573,25 +575,53 @@ impl Stm32h7 {
             || nvic.pending_enabled().any(|irq| preempts(irq + 16))
     }
 
-    /// Advances the peripherals, raises their interrupts, runs the DMA.
+    /// Advances the peripherals, runs the DMA, raises the interrupts.
     fn service(&mut self) {
         let periph = self.periph.clone();
-        let (lines, cpu_hz, job) = {
+        let (cpu_hz, job) = {
             let mut p = periph.lock().unwrap_or_else(|e| e.into_inner());
             self.next_event = p.update(self.now);
-            (p.irq_lines(), p.cpu_clock(), p.eth.dma_job())
+            (p.cpu_clock(), p.eth.dma_job())
         };
         self.ps_per_cycle = (PS_PER_S / cpu_hz.max(1)).max(1);
         if let Some(job) = job {
             let done = eth_dma(self.cpu.memory_mut(), job);
             self.periph().eth.dma_done(done);
         }
+        if self.run_dma() {
+            // what the DMA wrote may have started something
+            let next = self.periph().update(self.now);
+            self.next_event = next;
+        }
+        let lines = self.periph().irq_lines();
         let nvic = self.cpu.nvic_mut();
         for irq in lines {
             if !nvic.is_pending(irq) && !nvic.is_active(irq) {
                 nvic.set_pending(irq);
             }
         }
+    }
+
+    /// Moves the data items the DMA streams can move now, through the bus;
+    /// whether any moved.
+    fn run_dma(&mut self) -> bool {
+        let mut moved = false;
+        for _ in 0..DMA_ITEMS {
+            let Some(item) = self.periph().dma_next() else {
+                break;
+            };
+            let mut buf = [0u8; 4];
+            let data = &mut buf[..item.size];
+            let ok = self.cpu.memory().read(u64::from(item.source), data).is_ok()
+                && self
+                    .cpu
+                    .memory_mut()
+                    .write(u64::from(item.destination), data)
+                    .is_ok();
+            self.periph().dma_moved(item, ok);
+            moved = true;
+        }
+        moved
     }
 
     /// The LTDC's picture, composed from the frame buffers in memory; `None`
@@ -1014,6 +1044,51 @@ mod tests {
         assert_eq!(chip.read_u32(SECTOR + 4), Some(u32::MAX));
         assert_eq!(chip.flash_generation(), 2);
         assert_eq!(chip.flash()[0x1E_0000..0x1E_0004], [0xFF; 4]);
+    }
+
+    /// Keeps the bytes an SPI sends.
+    struct Display(Arc<Mutex<Vec<u8>>>);
+
+    impl crate::devices::spi::SpiDevice for Display {
+        fn transfer(&mut self, word: u32, _bits: u8) -> u32 {
+            self.0.lock().unwrap().push(word as u8);
+            0
+        }
+    }
+
+    #[test]
+    fn the_dma_feeds_an_spi() {
+        const SPI1: u32 = 0x4001_3000;
+        const STREAM5: u32 = 0x4002_0400 + 0x10 + 5 * 0x18; // DMA2
+        const DATA: u32 = 0x2400_1000;
+        let mut chip = chip_running(&program(&[SPIN], &[]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        chip.periph().spi(1).device = Some(Box::new(Display(seen.clone())));
+        let data: Vec<u8> = (0..64).collect();
+        assert!(chip.load(DATA, &data));
+        chip.write_u32(0x4002_0800 + 4 * 13, 38); // DMAMUX1 channel 13: SPI1 TX
+        chip.write_u32(STREAM5 + 0x04, 64);
+        chip.write_u32(STREAM5 + 0x08, SPI1 + 0x20);
+        chip.write_u32(STREAM5 + 0x0C, DATA);
+        chip.write_u32(STREAM5, (1 << 6) | (1 << 10) | (1 << 4) | 1); // M2P, MINC, TCIE, EN
+        chip.write_u32(SPI1 + 0x08, (1 << 15) | 7); // CFG1: TXDMAEN, 8 bits
+        chip.write_u32(SPI1 + 0x0C, (1 << 22) | (1 << 17)); // CFG2: master, simplex TX
+        chip.write_u32(SPI1 + 0x04, 64); // TSIZE
+        chip.write_u32(SPI1, 1);
+        chip.write_u32(SPI1, 1 | (1 << 9)); // CSTART
+        assert!(chip.run_for(PS_PER_S / 1_000_000).is_none());
+        assert_eq!(*seen.lock().unwrap(), data);
+        assert_eq!(
+            chip.read_u32(SPI1 + 0x14).unwrap() & (1 << 3),
+            1 << 3,
+            "EOT"
+        );
+        assert_eq!(
+            chip.read_u32(0x4002_0404).unwrap() >> 6,
+            0b11_0000,
+            "TCIF5, HTIF5"
+        );
+        assert!(chip.cpu().nvic().is_pending(68), "DMA2_Stream5");
     }
 
     fn counter(chip: &Stm32h7) -> u32 {
