@@ -164,6 +164,10 @@ pub struct Stm32h7 {
     look: Option<Look>,
     look_pc: u32,
     look_instructions: u64,
+    /// Instructions run in the core's fast loop where it can.
+    fast: bool,
+    /// The flash's count of programs and erases last seen.
+    flash_generation_seen: u64,
     /// The interrupt lines high, kept between slices for its allocation.
     irq_lines: Vec<u16>,
 }
@@ -263,6 +267,8 @@ impl Stm32h7 {
             look: None,
             look_pc: u32::MAX,
             look_instructions: 0,
+            fast: false,
+            flash_generation_seen: 0,
             irq_lines: Vec::new(),
         };
         machine.reset();
@@ -304,6 +310,7 @@ impl Stm32h7 {
             .write(u64::from(address), bytes)
             .is_ok();
         self.periph().loading = false;
+        self.cpu.note_write(address, bytes.len() as u32);
         loaded
     }
 
@@ -477,6 +484,13 @@ impl Stm32h7 {
                     slice += 1;
                     continue;
                 }
+                if self.fast {
+                    let ran = self.run_fast(target, SLICE - slice, systick_external);
+                    if ran > 0 {
+                        slice += ran as u32;
+                        continue;
+                    }
+                }
                 match self.cpu.step() {
                     Ok(CpuExit::Wfi | CpuExit::Wfe) => {
                         if self.masked_interrupt_pending() {
@@ -520,6 +534,52 @@ impl Stm32h7 {
             }
         }
         None
+    }
+
+    /// Runs the instructions the core's fast loop can run (see
+    /// [`Stm32h7::set_fast`]) until `target` or `slice` instructions, or
+    /// SysTick's interrupt; returns how many ran.
+    fn run_fast(&mut self, target: u64, slice: u32, systick_external: bool) -> u64 {
+        let mut budget = target
+            .saturating_sub(self.now)
+            .div_ceil(self.ps_per_cycle)
+            .min(u64::from(slice));
+        if systick_external && let Some(systick) = self.systick_interrupt_in() {
+            budget = budget.min(systick.max(1));
+        }
+        // the places the loop looks at: a busy wait's, the host functions'
+        let mut stops = [0u32; 8];
+        let mut count = 0;
+        let places = (self.look_pc != u32::MAX)
+            .then_some(self.look_pc)
+            .into_iter()
+            .chain(self.measuring.as_ref().map(|m| m.ret))
+            .chain(self.hosted.iter().filter(|h| !h.off).map(|h| h.entry));
+        for place in places.take(stops.len()) {
+            stops[count] = place;
+            count += 1;
+        }
+        self.cpu.set_fast_stops(&stops[..count]);
+        let ran = self.cpu.run_fast(budget);
+        if ran > 0 {
+            self.now += ran * self.ps_per_cycle;
+            self.instructions += ran;
+            if systick_external {
+                self.count_systick(ran, false);
+            }
+            self.clock
+                .now
+                .store(self.now, std::sync::atomic::Ordering::Relaxed);
+        }
+        ran
+    }
+
+    /// Runs the instructions in the core's fast loop where it can (`on`):
+    /// the same instructions in the same virtual time as one by one, with
+    /// less work for each; an instruction reaching a peripheral, faulting,
+    /// or changing what interrupts the core runs one by one. Off by default.
+    pub fn set_fast(&mut self, on: bool) {
+        self.fast = on;
     }
 
     /// Counts `cycles` of the CPU clock on SysTick: on its external clock,
@@ -687,7 +747,16 @@ impl Stm32h7 {
         self.ps_per_cycle = (PS_PER_S / cpu_hz.max(1)).max(1);
         if let Some(job) = job {
             let done = eth_dma(self.cpu.memory_mut(), job);
+            for &(address, len) in &done.written {
+                self.cpu.note_write(address, len);
+            }
             self.periph().eth.dma_done(done);
+        }
+        let generation = self.periph().flash.generation;
+        if generation != self.flash_generation_seen {
+            // erased or programmed: what the core decoded there is old
+            self.flash_generation_seen = generation;
+            self.cpu.forget_decoded();
         }
         self.run_idma();
         if self.run_dma() {
@@ -715,6 +784,7 @@ impl Stm32h7 {
             let read = match job {
                 IdmaJob::ToMemory { address, data } => {
                     let _ = self.cpu.memory_mut().write(u64::from(address), &data);
+                    self.cpu.note_write(address, data.len() as u32);
                     None
                 }
                 IdmaJob::FromMemory { address, len } => {
@@ -746,6 +816,7 @@ impl Stm32h7 {
                     .memory_mut()
                     .write(u64::from(item.destination), data)
                     .is_ok();
+            self.cpu.note_write(item.destination, item.size as u32);
             self.periph().dma_moved(item, ok);
             moved = true;
         }
@@ -866,6 +937,7 @@ fn eth_dma(memory: &mut dyn ArmMemory, job: DmaJob) -> DmaDone {
                 done.dropped += 1;
                 continue;
             }
+            done.written.push((buf, bytes.len() as u32));
             let _ = memory.write(u64::from(desc + 4), &0u32.to_le_bytes());
             let _ = memory.write(u64::from(desc + 8), &0u32.to_le_bytes());
             let status = FD | LD | (bytes.len() as u32 & 0x7FFF);
@@ -1101,6 +1173,70 @@ mod tests {
         );
         assert_eq!(counter(&chip), 50);
         (chip.now(), chip.instructions)
+    }
+
+    /// The time, instructions and registers after `run` drives `chip`.
+    fn outcome(mut chip: Stm32h7, run: impl Fn(&mut Stm32h7)) -> (u64, u64, [u32; 16], u32) {
+        run(&mut chip);
+        (
+            chip.now(),
+            chip.instructions,
+            chip.registers(),
+            counter(&chip),
+        )
+    }
+
+    #[test]
+    fn the_fast_loop_gives_the_same_runs() {
+        let both = |make: &dyn Fn() -> Stm32h7, run: &dyn Fn(&mut Stm32h7)| {
+            let reference = outcome(make(), run);
+            let mut fast = make();
+            fast.set_fast(true);
+            assert_eq!(outcome(fast, run), reference);
+        };
+        // SysTick's interrupts while the core runs, on both of its clocks
+        for csr in [7, 3] {
+            let make = || {
+                let mut main = Vec::new();
+                start_systick(&mut main, 1000, csr);
+                main.extend([SPIN, SPIN]);
+                chip_running(&program(&main, &count_ticks()))
+            };
+            both(&make, &|chip| {
+                chip.run_for(PS_PER_S / 1000);
+            });
+        }
+        // a busy wait, skipped or not
+        for skip in [false, true] {
+            let make = move || {
+                let mut main = Vec::new();
+                start_systick(&mut main, 64_000, 7);
+                mov32(&mut main, 0, COUNTER);
+                main.extend([0x6801, 0x2932, 0xD1FC, 0xBE02]);
+                let mut chip = chip_running(&program(&main, &count_ticks()));
+                chip.set_skip_busy_waits(skip);
+                chip
+            };
+            both(&make, &|chip| {
+                chip.run_for(PS_PER_S);
+            });
+        }
+        // a host function measured, then run on the host
+        let make = || {
+            let mut chip = counting_chip();
+            chip.host_function(
+                INCREMENT | 1,
+                "increment",
+                Box::new(Increment {
+                    step: 1,
+                    expected: 0,
+                }),
+            );
+            chip
+        };
+        both(&make, &|chip| {
+            chip.run_for(PS_PER_S);
+        });
     }
 
     #[test]

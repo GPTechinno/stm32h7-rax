@@ -248,6 +248,34 @@ impl ArmMemory for Bus {
         }
     }
 
+    fn read_plain(&self, address: u64, buf: &mut [u8]) -> bool {
+        match self.region_from(&self.last_data, address, buf.len()) {
+            Some((i, o)) => {
+                self.copy_out(i, o, buf);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write_plain(&mut self, address: u64, data: &[u8]) -> bool {
+        match self.region_from(&self.last_data, address, data.len()) {
+            Some((i, o)) if self.regions[i].writable => {
+                Clock::count(&self.clock.writes);
+                let bytes = &mut self.regions[i].bytes;
+                match data.len() {
+                    1 => bytes[o] = data[0],
+                    2 => bytes[o..o + 2].copy_from_slice(data),
+                    4 => bytes[o..o + 4].copy_from_slice(data),
+                    n => bytes[o..o + n].copy_from_slice(data),
+                }
+                true
+            }
+            // the flash is programmed through its interface: not plain
+            _ => false,
+        }
+    }
+
     fn fetch(&self, address: u64, buf: &mut [u8]) -> MemResult<()> {
         match self.region_from(&self.last_fetch, address, buf.len()) {
             Some((i, o)) => {

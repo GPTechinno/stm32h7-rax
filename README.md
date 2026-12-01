@@ -1,8 +1,8 @@
 # stm32h7-rax
 
 STM32H7 SoC emulator in Rust. The Cortex-M7 is [rax](https://github.com/Georges760/rax)'s Cortex-M
-core (its `feat/cortex-m7-fp-data` branch, our additions not upstream yet: the Private Peripheral Bus as
-memory, the Floating-point Extension (FPv5-D16), the reset value of VTOR), around it the memory map and the peripheral models of the
+core (its `feat/cortex-m-blocks` branch, our additions not upstream yet: the Private Peripheral Bus as
+memory, the Floating-point Extension (FPv5-D16), the reset value of VTOR, the fast loop), around it the memory map and the peripheral models of the
 STM32H747's Cortex-M7 (RM0399). Board emulators build on it: they give it the external memories, the
 QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, the input pin levels, and see
 the GPIO outputs (told of each change), the internal flash, the Ethernet frames and the LTDC's
@@ -10,7 +10,7 @@ picture.
 
 ## Building
 
-rax is not on crates.io yet, so this crate takes it from git: the `feat/cortex-m7-fp-data` branch of
+rax is not on crates.io yet, so this crate takes it from git: the `feat/cortex-m-blocks` branch of
 [Georges760/rax](https://github.com/Georges760/rax). Cargo checks out the whole repository, its
 research documents included: about 3.5 GB in `~/.cargo/git`. devenv (stable Rust).
 
@@ -72,6 +72,7 @@ picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffe
 | LTDC | timings, two layers behind their shadow registers (reloaded at once or at the first line after the active area, from the PLL3 R pixel clock), the reload interrupt, the current position; the picture composed from the frame buffers (every pixel format, CLUT, constant and pixel alpha blending over the background) |
 | DSI host | wrapper regulator and PLL ready once enabled, the D-PHY in its stop state, generic packets to the board's device on the link (long packets from the payload FIFO, read answers to the payload read FIFO), whether video mode streams the LTDC |
 | Others | registers that keep what is written; the first access to each is logged with its PC |
+| Fast loop | with `set_fast(true)`, the instructions run in rax's fast loop (`CortexMCpu::run_fast`) where it can: decoded once into a cache, without the work `step` does for each, the same instructions in the same virtual time; an instruction reaching a peripheral or the Private Peripheral Bus, faulting, returning from an exception or changing what interrupts the core runs one by one, as do all while an exception is pending; the DMAs', Ethernet's and the flash's writes and `load` are reported to the core, whose cache forgets the code they change |
 | Host functions | a function of the firmware run by the host (`Stm32h7::host_function`, a `HostFunction`): its first three calls run on the core, which measures their cycles and checks the host's results; then the host does its work and the core returns to its caller, charged the cycles measured, so virtual time stays the core's |
 
 Not modelled: the Cortex-M4 core, the flash's bank swapping, CRC unit and ECC, caches (identified,

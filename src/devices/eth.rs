@@ -77,6 +77,8 @@ pub struct DmaDone {
     pub waiting: Vec<Vec<u8>>,
     /// DMACSR bits to set.
     pub status: u32,
+    /// The buffers written with frames received: address, bytes.
+    pub written: Vec<(u32, u32)>,
 }
 
 pub struct Eth {
