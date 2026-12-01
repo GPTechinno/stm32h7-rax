@@ -12,8 +12,9 @@
 //! Reception: the frames the board queues ([`Usart::receive`], or a
 //! device's [`Answer`]) arrive back to back, each in RDR (or the 16-frame RX
 //! FIFO) at the end of its stop bit while RE and UE are set; a frame with
-//! RDR full is lost and sets ORE (unless OVRDIS). IDLE is set one frame
-//! time after the last frame, RTOF (RTOEN) RTOR bit times after it. RQR's
+//! RDR full is lost and sets ORE (unless OVRDIS). IDLE is set once the line
+//! stays idle for a frame time after the last frame, RTOF (RTOEN) for RTOR
+//! bit times: a start bit before then clears their count. RQR's
 //! RXFRQ drops the received data, TXFRQ the TX FIFO; ICR clears the flags;
 //! clearing UE stops everything and resets the flags. TEACK and REACK follow
 //! TE and RE. DMAT and DMAR ask the DMA for the frames to send (TXE) and
@@ -295,15 +296,27 @@ impl Usart {
                 self.arrived(at);
             } else if self.idle_at == Some(at) {
                 self.idle_at = None;
-                self.flags |= IDLE;
+                if !self.line_busy(at) {
+                    self.flags |= IDLE;
+                }
             } else {
                 self.rto_at = None;
-                if self.cr2 & RTOEN != 0 {
+                if self.cr2 & RTOEN != 0 && !self.line_busy(at) {
                     self.flags |= RTOF;
                 }
             }
         }
         self.next_event()
+    }
+
+    /// Whether a frame's start bit is on the receive line at `at`: one from
+    /// the board, or one sent in half-duplex.
+    fn line_busy(&self, at: u64) -> bool {
+        let sending = self.cr3 & HDSEL != 0
+            && self
+                .shifting
+                .is_some_and(|(_, end)| end.saturating_sub(self.frame_time().unwrap_or(0)) <= at);
+        sending || self.arriving.is_some_and(|(start, _)| start <= at)
     }
 
     /// Moves the next frame to the shift register.
@@ -551,6 +564,24 @@ mod tests {
         assert_eq!(usart.read(ISR, 4, 3 * frame + 24 * bit) & RTOF, RTOF);
         usart.write(ICR, 4, IDLE | RTOF, 0);
         assert_eq!(usart.read(ISR, 4, 5 * frame) & (IDLE | RTOF), 0);
+    }
+
+    #[test]
+    fn a_start_bit_before_the_timeout_clears_it() {
+        let mut usart = usart(UE | RE);
+        usart.write(CR2, 4, RTOEN, 0);
+        usart.write(RTOR, 4, 24, 0);
+        let (frame, bit) = (10 * PS_PER_S / 115_163, PS_PER_S / 115_163);
+        // a frame, then another starting 20 bit times after its end: idle for
+        // two frame times, not for the 24 bit times of the timeout
+        usart.receive_at(0, &[1]);
+        assert_eq!(usart.read(RDR, 4, frame), 1);
+        usart.receive_at(frame + 20 * bit, &[2]);
+        let second = 2 * frame + 20 * bit;
+        assert_eq!(usart.read(ISR, 4, second - 1) & (RTOF | IDLE), IDLE);
+        assert_eq!(usart.read(RDR, 4, second), 2);
+        // then silence: the timeout after 24 bit times
+        assert_eq!(usart.read(ISR, 4, second + 24 * bit) & RTOF, RTOF);
     }
 
     #[test]
