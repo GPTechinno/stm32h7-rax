@@ -430,7 +430,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "rax"
 version = "0.1.0"
-source = "git+https://github.com/Georges760/rax?branch=feat%2Fcortex-m-blocks#9a87edbf325d88c17da8f4fb15b6b687dea6fe42"
+source = "git+https://github.com/Georges760/rax?branch=feat%2Fcortex-m-blocks#e40d2d2672b0c901c41fb9372e4b90884e086a2e"
 dependencies = [
  "bitflags",
  "clap",
