@@ -5,6 +5,7 @@
 //! first access to each is reported in [`Peripherals::log`], with the PC
 //! that made it.
 
+pub mod adc;
 pub mod dma;
 pub mod dsi;
 pub mod eth;
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use adc::Adc;
 use dma::{Dma, DmaItem, DmaMux};
 use dsi::Dsi;
 use eth::Eth;
@@ -112,6 +114,12 @@ const SPIS: [(u32, usize, u16); 6] = [
     (0x5800_1400, 8, 86),  // SPI6
 ];
 
+/// ADC1, ADC2 and ADC3, then the common registers of ADC1 and ADC2, and of
+/// ADC3.
+const ADCS: [u32; 3] = [0x4002_2000, 0x4002_2100, 0x5802_6000];
+const ADC_COMMONS: [u32; 2] = [0x4002_2300, 0x5802_6300];
+pub const IRQ_ADC1_2: u16 = 18;
+pub const IRQ_ADC3: u16 = 127;
 const DMA1_BASE: u32 = 0x4002_0000;
 const DMA2_BASE: u32 = 0x4002_0400;
 const DMAMUX1_BASE: u32 = 0x4002_0800;
@@ -176,6 +184,10 @@ pub struct Peripherals {
     /// DMA1 and DMA2.
     pub dma: [Dma; 2],
     pub dmamux: DmaMux,
+    /// ADC1 to ADC3, indexed from 0: see [`Peripherals::adc`].
+    pub adcs: [Adc; 3],
+    /// The common registers of ADC1 and ADC2, and of ADC3.
+    pub adc_common: [RegFile; 2],
     /// The DMA stream served last.
     dma_turn: usize,
     /// The other blocks of 1 KB, by base address.
@@ -218,6 +230,8 @@ impl Peripherals {
             spis: SPIS.iter().map(|&(_, fifo, _)| Spi::new(fifo)).collect(),
             dma: [Dma::new(), Dma::new()],
             dmamux: DmaMux::new(),
+            adcs: [Adc::new(), Adc::new(), Adc::new()],
+            adc_common: [RegFile::default(), RegFile::default()],
             dma_turn: 15,
             other: BTreeMap::new(),
             log: Vec::new(),
@@ -230,9 +244,9 @@ impl Peripherals {
     /// backup domain (BDCR, the RTC and its backup registers), with what the
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
     /// sent, the device on the DSI link, the GPIO watcher and the input
-    /// levels, the devices of the USARTs, I2Cs and SPIs), the internal
-    /// flash's option bytes, and the reset flags `flags` added to those the
-    /// firmware did not clear.
+    /// levels, the devices of the USARTs, I2Cs and SPIs, the ADCs' inputs),
+    /// the internal flash's option bytes, and the reset flags `flags` added
+    /// to those the firmware did not clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -250,6 +264,9 @@ impl Peripherals {
         }
         for (new, old) in fresh.spis.iter_mut().zip(&mut self.spis) {
             new.device = old.device.take();
+        }
+        for (new, old) in fresh.adcs.iter_mut().zip(&mut self.adcs) {
+            new.input = old.input.take();
         }
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
@@ -273,6 +290,12 @@ impl Peripherals {
         let ltdc = self.ltdc.update(now, self.rcc.ltdc_clock());
         let iwdg = self.iwdg.update(now);
         let flash = self.flash.update(now);
+        let mut adcs = Vec::new();
+        for index in 0..3 {
+            let clock = self.adc_clock(index);
+            self.adcs[index].set_clock(clock);
+            adcs.extend(self.adcs[index].update(now));
+        }
         let mut usarts = Vec::new();
         for (usart, &(_, apb2, _)) in self.usarts.iter_mut().zip(USARTS.iter()) {
             usart.set_clock(self.rcc.usart_clock(apb2));
@@ -288,6 +311,7 @@ impl Peripherals {
             .chain(iwdg)
             .chain(flash)
             .chain(usarts)
+            .chain(adcs)
             .min()
     }
 
@@ -319,6 +343,12 @@ impl Peripherals {
                 .filter(|(u, _)| u.irq())
                 .map(|(_, &(_, _, irq))| irq),
         );
+        if self.adcs[0].irq() || self.adcs[1].irq() {
+            lines.push(IRQ_ADC1_2);
+        }
+        if self.adcs[2].irq() {
+            lines.push(IRQ_ADC3);
+        }
         for (controller, dma) in self.dma.iter().enumerate() {
             for (stream, high) in dma.irqs().into_iter().enumerate() {
                 if high {
@@ -419,6 +449,8 @@ impl Peripherals {
         };
         let tx = id.is_multiple_of(2);
         match id {
+            9 | 10 => self.adcs[id as usize - 9].dma_request(),
+            115 => self.adcs[2].dma_request(),
             33..=36 => i2c(1 + (id as usize - 33) / 2, tx),
             37..=40 => spi(1 + (id as usize - 37) / 2, tx),
             41..=46 => usart(1 + (id as usize - 41) / 2, tx),
@@ -461,6 +493,36 @@ impl Peripherals {
     /// The item a DMA stream moved, or failed to.
     pub(crate) fn dma_moved(&mut self, item: DmaItem, ok: bool) {
         self.dma[item.stream / 8].moved(item.stream % 8, ok);
+    }
+
+    /// ADC `n` (1 to 3).
+    pub fn adc(&mut self, n: usize) -> &mut Adc {
+        &mut self.adcs[n - 1]
+    }
+
+    /// The clock of ADC `index` (0 to 2): CKMODE and PRESC of its common
+    /// CCR, from the kernel clock or HCLK.
+    fn adc_clock(&self, index: usize) -> u64 {
+        const PRESCALERS: [u64; 12] = [1, 2, 4, 6, 8, 10, 12, 16, 32, 64, 128, 256];
+        let ccr = self.adc_common[usize::from(index == 2)].get(0x08);
+        match (ccr >> 16) & 3 {
+            0 => {
+                let presc = PRESCALERS[(((ccr >> 18) & 0xF) as usize).min(11)];
+                self.rcc.adc_kernel_clock() / presc
+            }
+            mode => self.rcc.hclk() >> (mode - 1),
+        }
+    }
+
+    /// The ADC at `address` (0 to 2), its clock set.
+    fn adc_at(&mut self, address: u32) -> Option<&mut Adc> {
+        let index = ADCS
+            .iter()
+            .position(|&base| (base..base + 0x100).contains(&address))?;
+        let clock = self.adc_clock(index);
+        let adc = &mut self.adcs[index];
+        adc.set_clock(clock);
+        Some(adc)
     }
 
     /// SPI `n` (1 to 6).
@@ -540,6 +602,15 @@ impl Peripherals {
         if let Some(usart) = self.usart_at(address) {
             return Some(usart.read(address & 0x3FF, size, now));
         }
+        if let Some(adc) = self.adc_at(address) {
+            return Some(adc.read(address & 0xFF, size, now));
+        }
+        if let Some(i) = ADC_COMMONS
+            .iter()
+            .position(|&base| (base..base + 0x100).contains(&address))
+        {
+            return Some(self.adc_common[i].read(address & 0xFF, size));
+        }
         if let Some(i) = Self::i2c_index(address) {
             return Some(self.i2cs[i].read(address & 0x3FF, size));
         }
@@ -613,6 +684,17 @@ impl Peripherals {
         }
         if let Some(usart) = self.usart_at(address) {
             usart.write(address & 0x3FF, size, value, now);
+            return true;
+        }
+        if let Some(adc) = self.adc_at(address) {
+            adc.write(address & 0xFF, size, value, now);
+            return true;
+        }
+        if let Some(i) = ADC_COMMONS
+            .iter()
+            .position(|&base| (base..base + 0x100).contains(&address))
+        {
+            self.adc_common[i].write(address & 0xFF, size, value);
             return true;
         }
         if let Some(i) = Self::i2c_index(address) {

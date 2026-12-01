@@ -16,7 +16,9 @@ const PLLCFGR: u32 = 0x2C;
 const PLL1DIVR: u32 = 0x30;
 const PLL2DIVR: u32 = 0x38;
 const PLL3DIVR: u32 = 0x40;
+const D1CCIPR: u32 = 0x4C;
 const D2CCIP2R: u32 = 0x54;
+const D3CCIPR: u32 = 0x58;
 const BDCR: u32 = 0x70;
 const CSR: u32 = 0x74;
 const RSR: u32 = 0xD0;
@@ -268,6 +270,35 @@ impl Rcc {
             3 => self.hsi(),
             4 => CSI_HZ,
             5 => LSE_HZ,
+            _ => 0,
+        }
+    }
+
+    /// The output R of PLL `n` (1 to 3), 0 when off or not enabled in
+    /// PLLCFGR (DIVRxEN).
+    pub fn pll_r(&self, n: u32) -> u64 {
+        if self.regs.get(PLLCFGR) & (1 << (18 + 3 * (n - 1))) == 0 {
+            return 0;
+        }
+        self.pll_output(n, 24)
+    }
+
+    /// `per_ck`, from D1CCIPR's CKPERSEL: HSI, CSI or HSE.
+    pub fn per_clock(&self) -> u64 {
+        match (self.regs.get(D1CCIPR) >> 28) & 3 {
+            0 => self.hsi(),
+            1 => CSI_HZ,
+            2 => self.hse_hz,
+            _ => 0,
+        }
+    }
+
+    /// The ADCs' kernel clock, from D3CCIPR: PLL2 P, PLL3 R or `per_ck`.
+    pub fn adc_kernel_clock(&self) -> u64 {
+        match (self.regs.get(D3CCIPR) >> 16) & 3 {
+            0 if self.regs.get(PLLCFGR) & (1 << 19) != 0 => self.pll_p(2),
+            1 => self.pll_r(3),
+            2 => self.per_clock(),
             _ => 0,
         }
     }
