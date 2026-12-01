@@ -174,15 +174,15 @@ pub struct Stm32h7 {
 
 /// The core's state and the bus's counts, to know a loop that only waits:
 /// back at the same PC with the same registers, nothing written and no
-/// peripheral read meanwhile, only an interrupt can change its course.
-#[derive(PartialEq, Eq)]
+/// peripheral read meanwhile, only an interrupt can change its course. The
+/// registers are taken only once the counts stayed the same.
 struct Look {
     pc: u32,
-    /// R0-R12, MSP, PSP, LR, xPSR, CONTROL, PRIMASK, FAULTMASK, BASEPRI,
-    /// FPSCR.
-    registers: [u32; 22],
     writes: u64,
     peripheral_reads: u64,
+    /// R0-R12, MSP, PSP, LR, xPSR, CONTROL, PRIMASK, FAULTMASK, BASEPRI,
+    /// FPSCR.
+    registers: Option<[u32; 22]>,
 }
 
 /// Loads the loadable segments of `elf` at their physical addresses.
@@ -652,7 +652,7 @@ impl Stm32h7 {
         self.look_pc = u32::MAX;
     }
 
-    fn current_look(&self) -> Look {
+    fn registers_now(&self) -> [u32; 22] {
         let r = self.cpu.export_regs();
         let mut registers = [0; 22];
         registers[..13].copy_from_slice(&r.r);
@@ -667,31 +667,54 @@ impl Stm32h7 {
             r.basepri,
             r.fpscr,
         ]);
+        registers
+    }
+
+    /// The bus's counts of writes and of peripheral reads.
+    fn counts(&self) -> (u64, u64) {
         let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-        Look {
-            pc: self.pc(),
-            registers,
-            writes: count(&self.clock.writes),
-            peripheral_reads: count(&self.clock.peripheral_reads),
-        }
+        (
+            count(&self.clock.writes),
+            count(&self.clock.peripheral_reads),
+        )
     }
 
     fn take_look(&mut self) {
-        let look = self.current_look();
-        self.look_pc = look.pc;
-        self.look = Some(look);
+        let (writes, peripheral_reads) = self.counts();
+        let pc = self.pc();
+        self.look_pc = pc;
+        self.look = Some(Look {
+            pc,
+            writes,
+            peripheral_reads,
+            registers: None,
+        });
         self.look_instructions = self.instructions;
     }
 
     /// Back at the PC of the last look: whether the core is in a loop that
     /// only waits; else the look is taken again here.
     fn busy_waiting(&mut self) -> bool {
-        if self.instructions > self.look_instructions
-            && self.look.as_ref() == Some(&self.current_look())
-        {
+        let (writes, peripheral_reads) = self.counts();
+        let pc = self.pc();
+        let quiet = self.instructions > self.look_instructions
+            && self.look.as_ref().is_some_and(|look| {
+                (look.pc, look.writes, look.peripheral_reads) == (pc, writes, peripheral_reads)
+            });
+        if !quiet {
+            self.take_look();
+            return false;
+        }
+        // nothing written nor read since: the registers decide, taken now if
+        // not yet (the next pass compares them)
+        let registers = self.registers_now();
+        let instructions = self.instructions;
+        let look = self.look.as_mut().expect("a look");
+        if look.registers == Some(registers) {
             return true;
         }
-        self.take_look();
+        look.registers = Some(registers);
+        self.look_instructions = instructions;
         false
     }
 

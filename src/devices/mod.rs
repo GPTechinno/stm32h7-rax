@@ -328,7 +328,9 @@ impl Peripherals {
         }
         let mut usarts = Vec::new();
         for (usart, &(_, apb2, _)) in self.usarts.iter_mut().zip(USARTS.iter()) {
-            usart.set_clock(self.rcc.usart_clock(apb2));
+            if !usart.is_idle() {
+                usart.set_clock(self.rcc.usart_clock(apb2));
+            }
             usarts.extend(usart.update(now));
         }
         self.timers
