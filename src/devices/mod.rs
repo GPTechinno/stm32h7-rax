@@ -457,6 +457,16 @@ impl Peripherals {
         ));
     }
 
+    /// Timer TIM`n` (1-8, 12-17).
+    pub fn timer(&mut self, n: usize) -> &mut Timer {
+        const NUMBERS: [usize; 14] = [2, 3, 4, 5, 6, 7, 12, 13, 14, 1, 8, 15, 16, 17];
+        let index = NUMBERS
+            .iter()
+            .position(|&t| t == n)
+            .unwrap_or_else(|| panic!("no TIM{n}"));
+        &mut self.timers[index]
+    }
+
     /// USART or UART `n` (1 to 8).
     pub fn usart(&mut self, n: usize) -> &mut Usart {
         &mut self.usarts[n - 1]
@@ -597,7 +607,7 @@ impl Peripherals {
         Some(usart)
     }
 
-    fn timer(address: u32) -> Option<usize> {
+    fn timer_index(address: u32) -> Option<usize> {
         TIMERS
             .iter()
             .position(|&(base, ..)| (base..base + 0x400).contains(&address))
@@ -637,7 +647,7 @@ impl Peripherals {
 
     fn read_inner(&mut self, address: u32, size: u32) -> Option<u32> {
         let now = self.clock.now();
-        if let Some(i) = Self::timer(address) {
+        if let Some(i) = Self::timer_index(address) {
             return Some(self.timers[i].read(address & 0x3FF, size, now));
         }
         if let Some(usart) = self.usart_at(address) {
@@ -725,7 +735,7 @@ impl Peripherals {
 
     fn write_inner(&mut self, address: u32, size: u32, value: u32) -> bool {
         let now = self.clock.now();
-        if let Some(i) = Self::timer(address) {
+        if let Some(i) = Self::timer_index(address) {
             self.timers[i].write(address & 0x3FF, size, value, now);
             return true;
         }

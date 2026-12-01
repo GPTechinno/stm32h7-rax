@@ -11,6 +11,7 @@ const CR1: u32 = 0x00;
 const DIER: u32 = 0x0C;
 const SR: u32 = 0x10;
 const EGR: u32 = 0x14;
+const CCER: u32 = 0x20;
 const CNT: u32 = 0x24;
 const PSC: u32 = 0x28;
 const ARR: u32 = 0x2C;
@@ -59,6 +60,37 @@ impl Timer {
             since: 0,
             clock: 1,
         }
+    }
+
+    /// The prescaler (PSC) and auto-reload (ARR) registers.
+    pub fn psc(&self) -> u32 {
+        self.psc
+    }
+
+    pub fn arr(&self) -> u32 {
+        self.arr
+    }
+
+    /// The compare register of channel `channel` (1 to 4).
+    pub fn ccr(&self, channel: usize) -> u32 {
+        self.ccr[channel - 1]
+    }
+
+    /// Whether the counter is enabled (CEN).
+    pub fn enabled(&self) -> bool {
+        self.cr1 & CEN != 0
+    }
+
+    /// Whether the output of channel `channel` (1 to 4) is enabled (CCER
+    /// CCxE).
+    pub fn output_enabled(&self, channel: usize) -> bool {
+        self.regs.get(CCER) & (1 << (4 * (channel - 1))) != 0
+    }
+
+    /// The duty cycle of channel `channel` (1 to 4) in PWM mode 1: CCR /
+    /// (ARR + 1), at most 1.
+    pub fn duty(&self, channel: usize) -> f64 {
+        (f64::from(self.ccr(channel)) / (f64::from(self.arr) + 1.0)).min(1.0)
     }
 
     fn running(&self) -> bool {
