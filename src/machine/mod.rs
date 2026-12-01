@@ -278,6 +278,12 @@ impl Stm32h7 {
         self.read_bytes(FLASH_BASE, FLASH_SIZE).unwrap_or_default()
     }
 
+    /// Goes up with each program and erase of the internal flash by the
+    /// firmware, for the board to know when to save [`Stm32h7::flash`].
+    pub fn flash_generation(&self) -> u64 {
+        self.periph().flash.generation
+    }
+
     pub fn periph(&self) -> MutexGuard<'_, Peripherals> {
         self.periph.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -983,6 +989,31 @@ mod tests {
         // the firmware's writes do not program the flash
         chip.write_u32(FLASH_BASE + 0x4_0000, 0);
         assert_eq!(&chip.flash()[0x4_0000..0x4_0008], b"firmware");
+    }
+
+    #[test]
+    fn the_firmware_programs_and_erases_the_flash() {
+        const FLASH: u32 = 0x5200_2000;
+        const SECTOR: u32 = 0x081E_0000; // bank 2, sector 7
+        let mut chip = chip_running(&program(&[SPIN], &[]));
+        chip.write_u32(FLASH + 0x104, 0x4567_0123); // KEYR2
+        chip.write_u32(FLASH + 0x104, 0xCDEF_89AB);
+        chip.write_u32(FLASH + 0x10C, 0x32); // CR2: PG, PSIZE 64 bits
+        for i in 0..8 {
+            chip.write_u32(SECTOR + 4 * i, 0x100 + i);
+        }
+        assert_eq!(chip.read_u32(SECTOR + 4), Some(0x101));
+        assert_eq!(chip.flash_generation(), 1);
+        let sr2 = |chip: &Stm32h7| chip.read_u32(FLASH + 0x110).unwrap();
+        assert_eq!(sr2(&chip), 0b101, "QW and BSY");
+        assert!(chip.run_for(PS_PER_S / 10_000).is_none()); // 100 us
+        assert_eq!(sr2(&chip), 1 << 16, "EOP");
+        // sector 7 erased
+        chip.write_u32(FLASH + 0x10C, (7 << 8) | 0x34);
+        chip.write_u32(FLASH + 0x10C, (7 << 8) | 0x34 | 0x80);
+        assert_eq!(chip.read_u32(SECTOR + 4), Some(u32::MAX));
+        assert_eq!(chip.flash_generation(), 2);
+        assert_eq!(chip.flash()[0x1E_0000..0x1E_0004], [0xFF; 4]);
     }
 
     fn counter(chip: &Stm32h7) -> u32 {

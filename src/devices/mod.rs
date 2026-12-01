@@ -7,6 +7,7 @@
 
 pub mod dsi;
 pub mod eth;
+pub mod flash;
 pub mod fmc;
 pub mod gpio;
 pub mod iwdg;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use dsi::Dsi;
 use eth::Eth;
+use flash::Flash;
 use fmc::Fmc;
 use gpio::Gpio;
 use iwdg::Iwdg;
@@ -91,6 +93,7 @@ const DBGMCU_BASE: u32 = 0x5C00_1000;
 /// DBGMCU_IDCODE of the STM32H745/H747/H755/H757: DEV_ID 0x450, revision V.
 const IDCODE: u32 = 0x2003_6450;
 
+pub const IRQ_FLASH: u16 = 4;
 pub const IRQ_ETH: u16 = 61;
 pub const IRQ_RNG: u16 = 80;
 pub const IRQ_LTDC: u16 = 88;
@@ -102,7 +105,7 @@ pub struct Peripherals {
     pub clock: Arc<Clock>,
     pub rcc: Rcc,
     pub pwr: Pwr,
-    pub flash: RegFile,
+    pub flash: Flash,
     pub syscfg: RegFile,
     pub exti: RegFile,
     pub hsem: RegFile,
@@ -134,7 +137,7 @@ impl Peripherals {
             clock,
             rcc: Rcc::new(hse_hz),
             pwr: Pwr::new(),
-            flash: RegFile::default(),
+            flash: Flash::default(),
             syscfg: RegFile::default(),
             exti: RegFile::default(),
             hsem: RegFile::default(),
@@ -161,8 +164,9 @@ impl Peripherals {
     /// A system reset: every peripheral back to its reset state but the
     /// backup domain (BDCR, the RTC and its backup registers), with what the
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
-    /// sent, the device on the DSI link, the input levels), and the reset
-    /// flags `flags` added to those the firmware did not clear.
+    /// sent, the device on the DSI link, the input levels), the internal
+    /// flash's option bytes, and the reset flags `flags` added to those the
+    /// firmware did not clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -174,6 +178,7 @@ impl Peripherals {
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
         }
+        fresh.flash = self.flash.after_reset();
         fresh.rcc.keep_backup_domain(&self.rcc);
         fresh.rcc.set_reset_flags(self.rcc.reset_flags() | flags);
         if let Some(rtc) = self.other.remove(&RTC_BASE) {
@@ -184,13 +189,14 @@ impl Peripherals {
         *self = fresh;
     }
 
-    /// Advances the timers, the LTDC and the watchdog to `now`; returns the
-    /// time of their next event.
+    /// Advances the timers, the LTDC, the watchdog and the flash to `now`;
+    /// returns the time of their next event.
     pub fn update(&mut self, now: u64) -> Option<u64> {
         let apb1 = self.rcc.timer_clock(false);
         let apb2 = self.rcc.timer_clock(true);
         let ltdc = self.ltdc.update(now, self.rcc.ltdc_clock());
         let iwdg = self.iwdg.update(now);
+        let flash = self.flash.update(now);
         self.timers
             .iter_mut()
             .filter_map(|t| {
@@ -199,6 +205,7 @@ impl Peripherals {
             })
             .chain(ltdc)
             .chain(iwdg)
+            .chain(flash)
             .min()
     }
 
@@ -210,6 +217,9 @@ impl Peripherals {
             .zip(TIMERS.iter())
             .filter_map(|(t, &(_, _, _, line))| line.filter(|_| t.irq()))
             .collect();
+        if self.flash.irq() {
+            lines.push(IRQ_FLASH);
+        }
         if self.eth.irq() {
             lines.push(IRQ_ETH);
         }
@@ -288,7 +298,7 @@ impl Peripherals {
                 self.iwdg.read(a - IWDG1_BASE, size)
             }
             a if (FLASH_BASE..FLASH_BASE + 0x1000).contains(&a) => {
-                self.flash.read(a - FLASH_BASE, size)
+                self.flash.read(a - FLASH_BASE, size, now)
             }
             a if (FMC_BASE..FMC_BASE + 0x1000).contains(&a) => self.fmc.read(a - FMC_BASE, size),
             a if (QUADSPI_BASE..QUADSPI_BASE + 0x1000).contains(&a) => {
@@ -354,7 +364,7 @@ impl Peripherals {
                 self.iwdg.write(a - IWDG1_BASE, value, now)
             }
             a if (FLASH_BASE..FLASH_BASE + 0x1000).contains(&a) => {
-                self.flash.write(a - FLASH_BASE, size, value)
+                self.flash.write(a - FLASH_BASE, size, value, now)
             }
             a if (FMC_BASE..FMC_BASE + 0x1000).contains(&a) => {
                 self.fmc.write(a - FMC_BASE, size, value)

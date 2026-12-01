@@ -32,24 +32,26 @@ let event = chip.run_for(1_000_000_000); // picoseconds: 1 ms
 `Stm32h7::new` loads the loadable segments of an ELF at their physical addresses (the flash, the
 RAMs) and resets the core, which boots from the vector table at the boot address;
 `Stm32h7::with_images` loads ELF and raw images (`Image::Elf`, `Image::Raw`) in order. `load` writes
-bytes in any memory, the internal flash included, before a reset; `flash` returns the internal flash.
-`run_for` runs in virtual time: one cycle of the core clock, computed from the RCC registers, per
-instruction; while the core sleeps (WFI, WFE) time jumps to the next peripheral event or SysTick
-interrupt. It stops early with an `Event`: a breakpoint, a fault, a watchdog reset or a system reset
-requested by the firmware (AIRCR.SYSRESETREQ), after which the board calls `system_reset` with the
-reset's flags (`devices::rcc::RESET_SOFTWARE`, `RESET_IWDG1`, `RESET_PIN`): the peripherals and the
-core reset, the memories kept. `periph()` gives the peripherals (GPIO inputs and outputs, the QSPI
-flash bytes, the Ethernet frames, the device on the DSI link, `log` and `trace` for the accesses);
-`ltdc_frame` composes the LTDC's picture from its frame buffers in memory; `rtt_read` reads a SEGGER
-RTT up buffer (defmt).
+bytes in any memory, the internal flash included, before a reset; `flash` returns the internal flash
+and `flash_generation` counts the firmware's programs and erases, for the board to save it. `run_for`
+runs in virtual time: one cycle of the core clock, computed from the RCC registers, per instruction;
+while the core sleeps (WFI, WFE) time jumps to the next peripheral event or SysTick interrupt. It
+stops early with an `Event`: a breakpoint, a fault, a watchdog reset or a system reset requested by
+the firmware (AIRCR.SYSRESETREQ), after which the board calls `system_reset` with the reset's flags
+(`devices::rcc::RESET_SOFTWARE`, `RESET_IWDG1`, `RESET_PIN`): the peripherals and the core reset, the
+memories kept. `periph()` gives the peripherals (GPIO inputs and outputs, the QSPI flash bytes, the
+Ethernet frames, the device on the DSI link, `log` and `trace` for the accesses); `ltdc_frame`
+composes the LTDC's picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up
+buffer (defmt).
 
 ## Model
 
 | Part | Status |
 |---|---|
-| Memories | flash (2 MB, written only by loading), ITCM, DTCM, AXI SRAM, SRAM1-4, backup SRAM, system memory with the unique ID and the flash size, external RAMs |
+| Memories | flash (2 MB, programmed through its interface or by loading), ITCM, DTCM, AXI SRAM, SRAM1-4, backup SRAM, system memory with the unique ID and the flash size, external RAMs |
 | RCC, PWR | registers kept, ready flags following their enables, PLL source and dividers protected while their PLL runs, the clock tree (SYSCLK, CPU, AHB, APB timer clocks, the LTDC's PLL3 R) computed from them; the reset flags (RSR, C1_RSR) of a power-on until the board sets those of another reset, cleared by RMVF |
 | GPIO A-K | modes, outputs (ODR, BSRR), alternate functions; inputs from the board |
+| FLASH | two banks of 1 MB, eight sectors of 128 KB: the CR1/2 and OPTCR keys (a wrong or second key locks until reset), 256-bit flash words gathered in the write buffer while PG is set (FW pads with ones), sector and bank erases, QW and BSY held for the typical durations by PSIZE (`flash.timing`), EOP and its interrupt, WRPERR, PGSERR, STRBERR, INCERR and CCR; option bytes (`flash.option_bytes`, RDP level 0 by default, kept across resets) changed by OPTSTART from the `_PRG` registers, which ignore writes while OPTCR is locked, and MER |
 | SysTick | the CPU clock (CLKSOURCE = 1) or the CPU clock divided by 8, counting the cycles the core sleeps; SYST_CALIB 0x3E8 |
 | Sleep | WFI and WFE wake on a pending interrupt PRIMASK masks, which is taken once PRIMASK is cleared |
 | TIM1-8, 12-17 | up-counting from the kernel clock and prescaler, update and compare flags, one interrupt line each (TIM1 and TIM8 without) |
@@ -63,6 +65,7 @@ RTT up buffer (defmt).
 | Others | registers that keep what is written; the first access to each is logged with its PC |
 | Host functions | a function of the firmware run by the host (`Stm32h7::host_function`, a `HostFunction`): its first three calls run on the core, which measures their cycles and checks the host's results; then the host does its work and the core returns to its caller, charged the cycles measured, so virtual time stays the core's |
 
-Not modelled: the Cortex-M4 core, caches (identified, maintenance has no effect), the MPU (stored, not
-enforced), DMA controllers and DMA2D, the LTDC's line interrupt and color keying, the DSI host's
-adapted command mode and link timings, the other peripherals' behaviour.
+Not modelled: the Cortex-M4 core, the flash's bank swapping, CRC unit and ECC, caches (identified,
+maintenance has no effect), the MPU (stored, not enforced), DMA controllers and DMA2D, the LTDC's
+line interrupt and color keying, the DSI host's adapted command mode and link timings, the other
+peripherals' behaviour.

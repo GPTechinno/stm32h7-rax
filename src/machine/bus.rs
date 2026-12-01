@@ -1,7 +1,7 @@
 //! The memory map of the Cortex-M7 (RM0399 section 2.3): the RAMs, the
-//! flash (written only by loading an image), the system memory with the
-//! unique ID, the external RAMs of the FMC, the QSPI window, and the
-//! peripherals.
+//! flash (programmed through its interface, or by loading an image), the
+//! system memory with the unique ID, the external RAMs of the FMC, the QSPI
+//! window, and the peripherals.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,7 @@ use rax::isa::arm::common::cpu::AccessType;
 use rax::isa::arm::common::memory::{ArmMemory, MemResult, MemoryError, MmioHandler};
 
 use crate::devices::Peripherals;
+use crate::devices::flash::FlashOp;
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
 pub const FLASH_SIZE: usize = 2 << 20;
@@ -21,7 +22,7 @@ const FLASH_SIZE_REG: u32 = 0x1FF1_E880;
 const QSPI_WINDOW: u32 = 0x9000_0000;
 const QSPI_WINDOW_END: u32 = 0xA000_0000;
 
-/// RAMs and ROMs: (base, bytes, writable).
+/// RAMs and ROMs: (base, bytes, writable). The flash is the first.
 const MEMORIES: [(u32, usize, bool); 8] = [
     (FLASH_BASE, FLASH_SIZE, false),
     (0x2400_0000, 512 << 10, true),    // AXI SRAM
@@ -146,7 +147,8 @@ impl Bus {
         let len = data.len();
         let fail = || unmapped(address, len, AccessType::Write);
         let address32 = u32::try_from(address).map_err(|_| fail())?;
-        let mut p = self.periph.lock().map_err(|_| fail())?;
+        let periph = self.periph.clone();
+        let mut p = periph.lock().map_err(|_| fail())?;
         if p.loading {
             return Err(fail());
         }
@@ -168,7 +170,30 @@ impl Bus {
             }
             done += size;
         }
+        self.apply_flash_ops(&mut p);
         Ok(())
+    }
+
+    /// Applies to the flash the programs and erases its interface queued.
+    fn apply_flash_ops(&mut self, p: &mut Peripherals) {
+        if p.flash.ops.is_empty() {
+            return;
+        }
+        let flash = &mut self.regions[0].bytes;
+        for op in p.flash.take_ops() {
+            match op {
+                FlashOp::Program { offset, word } => {
+                    let start = offset as usize;
+                    for (byte, new) in flash[start..start + word.len()].iter_mut().zip(word) {
+                        *byte &= new;
+                    }
+                }
+                FlashOp::Erase { offset, len } => {
+                    let start = offset as usize;
+                    flash[start..start + len as usize].fill(0xFF);
+                }
+            }
+        }
     }
 }
 
@@ -186,11 +211,22 @@ impl ArmMemory for Bus {
     fn write(&mut self, address: u64, data: &[u8]) -> MemResult<()> {
         match self.region(address, data.len()) {
             Some((i, o)) => {
-                let region = &mut self.regions[i];
-                if region.writable || self.periph.lock().is_ok_and(|p| p.loading) {
-                    region.bytes[o..o + data.len()].copy_from_slice(data);
+                if self.regions[i].writable {
+                    self.regions[i].bytes[o..o + data.len()].copy_from_slice(data);
+                    return Ok(());
                 }
-                // the flash is programmed through its interface, not written
+                let periph = self.periph.clone();
+                let Ok(mut p) = periph.lock() else {
+                    return Ok(());
+                };
+                if p.loading {
+                    self.regions[i].bytes[o..o + data.len()].copy_from_slice(data);
+                } else if i == 0 {
+                    // the flash is programmed through its interface
+                    let now = p.clock.now();
+                    p.flash.program(o as u32, data, now);
+                    self.apply_flash_ops(&mut p);
+                }
                 Ok(())
             }
             None => self.mmio_write(address, data),
