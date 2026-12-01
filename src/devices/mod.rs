@@ -6,6 +6,7 @@
 //! that made it.
 
 pub mod adc;
+pub mod dcmi;
 pub mod dma;
 pub mod dsi;
 pub mod eth;
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use adc::Adc;
+use dcmi::Dcmi;
 use dma::{Dma, DmaItem, DmaMux};
 use dsi::Dsi;
 use eth::Eth;
@@ -124,6 +126,8 @@ pub const IRQ_ADC1_2: u16 = 18;
 pub const IRQ_ADC3: u16 = 127;
 /// SDMMC1 and SDMMC2: base address, interrupt line.
 const SDMMCS: [(u32, u16); 2] = [(0x5200_7000, 49), (0x4802_2400, 124)];
+const DCMI_BASE: u32 = 0x4802_0000;
+pub const IRQ_DCMI: u16 = 78;
 const DMA1_BASE: u32 = 0x4002_0000;
 const DMA2_BASE: u32 = 0x4002_0400;
 const DMAMUX1_BASE: u32 = 0x4002_0800;
@@ -194,6 +198,7 @@ pub struct Peripherals {
     pub adc_common: [RegFile; 2],
     /// SDMMC1 and SDMMC2, indexed from 0: see [`Peripherals::sdmmc`].
     pub sdmmcs: [Sdmmc; 2],
+    pub dcmi: Dcmi,
     /// The DMA stream served last.
     dma_turn: usize,
     /// The other blocks of 1 KB, by base address.
@@ -239,6 +244,7 @@ impl Peripherals {
             adcs: [Adc::new(), Adc::new(), Adc::new()],
             adc_common: [RegFile::default(), RegFile::default()],
             sdmmcs: [Sdmmc::new(), Sdmmc::new()],
+            dcmi: Dcmi::new(),
             dma_turn: 15,
             other: BTreeMap::new(),
             log: Vec::new(),
@@ -252,8 +258,9 @@ impl Peripherals {
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
     /// sent, the device on the DSI link, the GPIO watcher and the input
     /// levels, the devices of the USARTs, I2Cs and SPIs, the ADCs' inputs,
-    /// the SDMMCs' cards), the internal flash's option bytes, and the reset
-    /// flags `flags` added to those the firmware did not clear.
+    /// the SDMMCs' cards, the DCMI's sensor), the internal flash's option
+    /// bytes, and the reset flags `flags` added to those the firmware did not
+    /// clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -278,6 +285,8 @@ impl Peripherals {
         for (new, old) in fresh.sdmmcs.iter_mut().zip(&mut self.sdmmcs) {
             new.card = old.card.take();
         }
+        fresh.dcmi.sensor = self.dcmi.sensor.take();
+        fresh.dcmi.frame_time = self.dcmi.frame_time;
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
         }
@@ -300,6 +309,7 @@ impl Peripherals {
         let ltdc = self.ltdc.update(now, self.rcc.ltdc_clock());
         let iwdg = self.iwdg.update(now);
         let flash = self.flash.update(now);
+        let dcmi = self.dcmi.update(now);
         let mut adcs = Vec::new();
         for index in 0..3 {
             let clock = self.adc_clock(index);
@@ -322,6 +332,7 @@ impl Peripherals {
             .chain(flash)
             .chain(usarts)
             .chain(adcs)
+            .chain(dcmi)
             .min()
     }
 
@@ -358,6 +369,9 @@ impl Peripherals {
         }
         if self.adcs[2].irq() {
             lines.push(IRQ_ADC3);
+        }
+        if self.dcmi.irq() {
+            lines.push(IRQ_DCMI);
         }
         for (sdmmc, &(_, irq)) in self.sdmmcs.iter().zip(SDMMCS.iter()) {
             if sdmmc.irq() {
@@ -465,6 +479,7 @@ impl Peripherals {
         let tx = id.is_multiple_of(2);
         match id {
             9 | 10 => self.adcs[id as usize - 9].dma_request(),
+            75 => self.dcmi.dma_request(),
             115 => self.adcs[2].dma_request(),
             33..=36 => i2c(1 + (id as usize - 33) / 2, tx),
             37..=40 => spi(1 + (id as usize - 37) / 2, tx),
@@ -647,6 +662,9 @@ impl Peripherals {
             return Some(self.sdmmcs[i].read(address & 0x3FF, size));
         }
         Some(match address {
+            a if (DCMI_BASE..DCMI_BASE + 0x400).contains(&a) => {
+                self.dcmi.read(a - DCMI_BASE, size, now)
+            }
             a if (DMA1_BASE..DMA2_BASE).contains(&a) => self.dma[0].read(a - DMA1_BASE, size),
             a if (DMA2_BASE..DMAMUX1_BASE).contains(&a) => self.dma[1].read(a - DMA2_BASE, size),
             a if (DMAMUX1_BASE..DMAMUX1_BASE + 0x400).contains(&a) => {
@@ -739,6 +757,9 @@ impl Peripherals {
             return true;
         }
         match address {
+            a if (DCMI_BASE..DCMI_BASE + 0x400).contains(&a) => {
+                self.dcmi.write(a - DCMI_BASE, size, value, now)
+            }
             a if (DMA1_BASE..DMA2_BASE).contains(&a) => {
                 self.dma[0].write(a - DMA1_BASE, size, value)
             }
