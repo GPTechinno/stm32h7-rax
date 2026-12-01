@@ -56,6 +56,7 @@ picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffe
 | FLASH | two banks of 1 MB, eight sectors of 128 KB: the CR1/2 and OPTCR keys (a wrong or second key locks until reset), 256-bit flash words gathered in the write buffer while PG is set (FW pads with ones), sector and bank erases, QW and BSY held for the typical durations by PSIZE (`flash.timing`), EOP and its interrupt, WRPERR, PGSERR, STRBERR, INCERR and CCR; option bytes (`flash.option_bytes`, RDP level 0 by default, kept across resets) changed by OPTSTART from the `_PRG` registers, which ignore writes while OPTCR is locked, and MER |
 | USART1-3, UART4/5, USART6, UART7/8 | frames in virtual time at the baud rate of their kernel clock (D2CCIP2R) through PRESC and BRR (OVER8), 7, 8 or 9 data bits; TDR and RDR or the 16-frame FIFOs; each frame sent reaches the board's `UartDevice` at the end of its stop bit, which may answer; frames from the board (`receive`, `receive_at`) arrive one frame time apart; half-duplex (HDSEL) receives what is sent; ORE (OVRDIS), IDLE, the receiver timeout (RTOEN, RTOF), RQR, ICR, TEACK and REACK, the interrupt lines |
 | I2C1-4 | master transfers, their bytes at once to the board's `I2cDevice`: START with SADD and RD_WRN (a NACK sets NACKF and a STOP follows), NBYTES from TXDR (TXIS) or into RXDR (RXNE), then TCR (RELOAD), a STOP (AUTOEND) or TC for a repeated START or a STOP; BUSY, STOPF, ICR, PE's reset, the event interrupt lines |
+| SPI1-6 | master transfers, their frames at once to the board's `SpiDevice`: CSTART with TSIZE frames of DSIZE + 1 bits in full duplex, simplex or half-duplex (COMM, HDDIR), TXDR and RXDR packing several frames in a wide access, the FIFOs (16 or 8 bytes), a full RX FIFO losing frames with OVR in full duplex (holding the transfer with MASRX, an RX DMA, or when only receiving), TXP, RXP, DXP by FTHLV packets, RXWNE, RXPLVL, TXTF, EOT, TXC, CSUSP and SUSP, IFCR; NSS driven by the SPI (SSOE, SSOM) told to the device; the interrupt lines |
 | SysTick | the CPU clock (CLKSOURCE = 1) or the CPU clock divided by 8, counting the cycles the core sleeps; SYST_CALIB 0x3E8 |
 | Sleep | WFI and WFE wake on a pending interrupt PRIMASK masks, which is taken once PRIMASK is cleared |
 | TIM1-8, 12-17 | up-counting from the kernel clock and prescaler, update and compare flags, one interrupt line each (TIM1 and TIM8 without) |
@@ -71,5 +72,5 @@ picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffe
 
 Not modelled: the Cortex-M4 core, the flash's bank swapping, CRC unit and ECC, caches (identified,
 maintenance has no effect), the MPU (stored, not enforced), DMA controllers and DMA2D, the bus
-timing of the I2Cs, the LTDC's line interrupt and color keying, the DSI host's adapted command
-mode and link timings, the other peripherals' behaviour.
+timing of the I2Cs and SPIs, the LTDC's line interrupt and color keying, the DSI host's adapted
+command mode and link timings, the other peripherals' behaviour.

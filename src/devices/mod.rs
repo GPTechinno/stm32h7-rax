@@ -18,6 +18,7 @@ pub mod quadspi;
 pub mod rcc;
 pub mod regfile;
 pub mod rng;
+pub mod spi;
 pub mod tim;
 pub mod usart;
 
@@ -38,6 +39,7 @@ use quadspi::{NorFlash, Quadspi};
 use rcc::{Pwr, Rcc};
 use regfile::RegFile;
 use rng::Rng;
+use spi::Spi;
 use tim::Timer;
 use usart::Usart;
 
@@ -98,6 +100,16 @@ const I2CS: [(u32, u16, u16); 4] = [
     (0x5800_1C00, 95, 96), // I2C4
 ];
 
+/// SPI1 to SPI6: base address, FIFO bytes, interrupt line.
+const SPIS: [(u32, usize, u16); 6] = [
+    (0x4001_3000, 16, 35), // SPI1
+    (0x4000_3800, 16, 36), // SPI2
+    (0x4000_3C00, 16, 51), // SPI3
+    (0x4001_3400, 8, 84),  // SPI4
+    (0x4001_5000, 8, 85),  // SPI5
+    (0x5800_1400, 8, 86),  // SPI6
+];
+
 const DSI_BASE: u32 = 0x5000_0000;
 const LTDC_BASE: u32 = 0x5000_1000;
 const ETH_BASE: u32 = 0x4002_8000;
@@ -154,6 +166,8 @@ pub struct Peripherals {
     pub usarts: Vec<Usart>,
     /// I2C1 to I2C4, indexed from 0: see [`Peripherals::i2c`].
     pub i2cs: Vec<I2c>,
+    /// SPI1 to SPI6, indexed from 0: see [`Peripherals::spi`].
+    pub spis: Vec<Spi>,
     /// The other blocks of 1 KB, by base address.
     pub other: BTreeMap<u32, RegFile>,
     /// First accesses to registers not modelled, and the traced accesses.
@@ -191,6 +205,7 @@ impl Peripherals {
             dsi: Dsi::new(),
             usarts: USARTS.iter().map(|_| Usart::new()).collect(),
             i2cs: I2CS.iter().map(|_| I2c::new()).collect(),
+            spis: SPIS.iter().map(|&(_, fifo, _)| Spi::new(fifo)).collect(),
             other: BTreeMap::new(),
             log: Vec::new(),
             trace: None,
@@ -202,9 +217,9 @@ impl Peripherals {
     /// backup domain (BDCR, the RTC and its backup registers), with what the
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
     /// sent, the device on the DSI link, the GPIO watcher and the input
-    /// levels, the devices of the USARTs and I2Cs), the internal flash's
-    /// option bytes, and the reset flags `flags` added to those the firmware
-    /// did not clear.
+    /// levels, the devices of the USARTs, I2Cs and SPIs), the internal
+    /// flash's option bytes, and the reset flags `flags` added to those the
+    /// firmware did not clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -218,6 +233,9 @@ impl Peripherals {
             new.device = old.device.take();
         }
         for (new, old) in fresh.i2cs.iter_mut().zip(&mut self.i2cs) {
+            new.device = old.device.take();
+        }
+        for (new, old) in fresh.spis.iter_mut().zip(&mut self.spis) {
             new.device = old.device.take();
         }
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
@@ -286,6 +304,13 @@ impl Peripherals {
                 .iter()
                 .zip(USARTS.iter())
                 .filter(|(u, _)| u.irq())
+                .map(|(_, &(_, _, irq))| irq),
+        );
+        lines.extend(
+            self.spis
+                .iter()
+                .zip(SPIS.iter())
+                .filter(|(s, _)| s.irq())
                 .map(|(_, &(_, _, irq))| irq),
         );
         for (i2c, &(_, event, error)) in self.i2cs.iter().zip(I2CS.iter()) {
@@ -358,6 +383,16 @@ impl Peripherals {
         &mut self.usarts[n - 1]
     }
 
+    /// SPI `n` (1 to 6).
+    pub fn spi(&mut self, n: usize) -> &mut Spi {
+        &mut self.spis[n - 1]
+    }
+
+    fn spi_index(address: u32) -> Option<usize> {
+        SPIS.iter()
+            .position(|&(base, ..)| (base..base + 0x400).contains(&address))
+    }
+
     /// I2C `n` (1 to 4).
     pub fn i2c(&mut self, n: usize) -> &mut I2c {
         &mut self.i2cs[n - 1]
@@ -428,6 +463,9 @@ impl Peripherals {
         if let Some(i) = Self::i2c_index(address) {
             return Some(self.i2cs[i].read(address & 0x3FF, size));
         }
+        if let Some(i) = Self::spi_index(address) {
+            return Some(self.spis[i].read(address & 0x3FF, size));
+        }
         Some(match address {
             a if (DSI_BASE..DSI_BASE + 0x1000).contains(&a) => self.dsi.read(a - DSI_BASE, size),
             a if (LTDC_BASE..LTDC_BASE + 0x1000).contains(&a) => {
@@ -494,6 +532,10 @@ impl Peripherals {
         }
         if let Some(i) = Self::i2c_index(address) {
             self.i2cs[i].write(address & 0x3FF, size, value);
+            return true;
+        }
+        if let Some(i) = Self::spi_index(address) {
+            self.spis[i].write(address & 0x3FF, size, value);
             return true;
         }
         match address {
