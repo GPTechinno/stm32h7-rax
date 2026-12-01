@@ -15,9 +15,9 @@
 //! packets of FTHLV + 1 frames, RXWNE and RXPLVL the frames received; TXTF
 //! once TSIZE frames are written, EOT and TXC once they are out, which ends
 //! the transfer (CSTART clears). CSUSP suspends it (SUSP). Clearing SPE
-//! empties the FIFOs. NSS driven by the SPI (SSOE) reaches the device:
-//! active from the first frame of a transfer to its end, and between frames
-//! with SSOM and MIDI above 1.
+//! empties the FIFOs and clears OVR, the other flags waiting for IFCR. NSS
+//! driven by the SPI (SSOE) reaches the device: active from the first frame
+//! of a transfer to its end, and between frames with SSOM and MIDI above 1.
 //!
 //! Not modelled: the bus timing (MBR, MSSI, MIDI as delays), slave mode,
 //! CRC, I2S, underrun and overrun, the mode fault.
@@ -386,11 +386,13 @@ impl Spi {
         self.run();
     }
 
-    /// SPE cleared: the transfer stops and the FIFOs empty.
+    /// SPE cleared: the transfer stops, the FIFOs empty and OVR clears (the
+    /// other flags wait for IFCR).
     fn disable(&mut self) {
         self.started = false;
         self.tx.clear();
         self.rx.clear();
+        self.flags &= !OVR;
         self.set_nss(false);
     }
 }
@@ -454,8 +456,11 @@ mod tests {
         }
         assert_eq!(log.lock().unwrap().len(), 480);
         assert_eq!(spi.read(SR, 4) & (EOT | OVR), EOT | OVR);
-        spi.write(IFCR, 4, EOT | OVR);
-        assert_eq!(spi.read(SR, 4) & OVR, 0);
+        // disabling the SPI clears OVR, not EOT
+        spi.write(CR1, 4, 0);
+        assert_eq!(spi.read(SR, 4) & (EOT | OVR), EOT);
+        spi.write(IFCR, 4, EOT);
+        assert_eq!(spi.read(SR, 4) & EOT, 0);
         // with MASRX the full RX FIFO holds the transfer
         let (mut spi, log) = self::spi(0);
         spi.write(CR2, 4, 32);
