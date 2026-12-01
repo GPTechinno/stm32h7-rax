@@ -284,6 +284,14 @@ impl Usart {
     /// Advances to `now`; returns the time of the next event.
     pub fn update(&mut self, now: u64) -> Option<u64> {
         self.now = self.now.max(now);
+        let idle = self.tx.is_empty()
+            && self.shifting.is_none()
+            && self.incoming.is_empty()
+            && self.idle_at.is_none()
+            && self.rto_at.is_none();
+        if idle {
+            return None;
+        }
         self.start_shifting(self.now);
         loop {
             self.schedule_arrival();

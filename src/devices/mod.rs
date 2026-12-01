@@ -348,12 +348,20 @@ impl Peripherals {
 
     /// The interrupt lines that are high.
     pub fn irq_lines(&self) -> Vec<u16> {
-        let mut lines: Vec<u16> = self
-            .timers
-            .iter()
-            .zip(TIMERS.iter())
-            .filter_map(|(t, &(_, _, _, line))| line.filter(|_| t.irq()))
-            .collect();
+        let mut lines = Vec::new();
+        self.irq_lines_into(&mut lines);
+        lines
+    }
+
+    /// [`Peripherals::irq_lines`] into `lines`, emptied first.
+    pub fn irq_lines_into(&self, lines: &mut Vec<u16>) {
+        lines.clear();
+        lines.extend(
+            self.timers
+                .iter()
+                .zip(TIMERS.iter())
+                .filter_map(|(t, &(_, _, _, line))| line.filter(|_| t.irq())),
+        );
         if self.flash.irq() {
             lines.push(IRQ_FLASH);
         }
@@ -410,7 +418,6 @@ impl Peripherals {
                 lines.push(error);
             }
         }
-        lines
     }
 
     /// Drives input pin `pin` of port `port` (A = 0) at `level`, as the board
@@ -517,6 +524,9 @@ impl Peripherals {
     /// The next data item a DMA stream can move: enabled, with items left
     /// and its request up (memory to memory needs none). Streams take turns.
     pub(crate) fn dma_next(&mut self) -> Option<DmaItem> {
+        if self.dma.iter().all(|dma| dma.active().next().is_none()) {
+            return None;
+        }
         for turn in 1..=16 {
             let stream = (self.dma_turn + turn) % 16;
             let (controller, index) = (stream / 8, stream % 8);

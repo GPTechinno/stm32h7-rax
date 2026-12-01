@@ -164,6 +164,8 @@ pub struct Stm32h7 {
     look: Option<Look>,
     look_pc: u32,
     look_instructions: u64,
+    /// The interrupt lines high, kept between slices for its allocation.
+    irq_lines: Vec<u16>,
 }
 
 /// The core's state and the bus's counts, to know a loop that only waits:
@@ -261,6 +263,7 @@ impl Stm32h7 {
             look: None,
             look_pc: u32::MAX,
             look_instructions: 0,
+            irq_lines: Vec::new(),
         };
         machine.reset();
         Ok(machine)
@@ -692,13 +695,15 @@ impl Stm32h7 {
             let next = self.periph().update(self.now);
             self.next_event = next;
         }
-        let lines = self.periph().irq_lines();
+        let mut lines = std::mem::take(&mut self.irq_lines);
+        self.periph().irq_lines_into(&mut lines);
         let nvic = self.cpu.nvic_mut();
-        for irq in lines {
+        for &irq in &lines {
             if !nvic.is_pending(irq) && !nvic.is_active(irq) {
                 nvic.set_pending(irq);
             }
         }
+        self.irq_lines = lines;
     }
 
     /// Moves the data of the SDMMCs' IDMA between their cards and memory.

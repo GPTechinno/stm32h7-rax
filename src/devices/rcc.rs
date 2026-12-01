@@ -6,6 +6,8 @@
 //! writes. The reset flags (RSR, and C1_RSR for the Cortex-M7) are those of a
 //! power-on until the board sets others; RMVF clears them.
 
+use std::cell::Cell;
+
 use super::regfile::RegFile;
 
 const CR: u32 = 0x00;
@@ -64,6 +66,8 @@ pub struct Rcc {
     regs: RegFile,
     hse_hz: u64,
     reset_flags: u32,
+    /// SYSCLK, kept until a register changes.
+    sysclk: Cell<Option<u64>>,
 }
 
 impl Rcc {
@@ -82,6 +86,7 @@ impl Rcc {
             ]),
             hse_hz: u64::from(hse_hz),
             reset_flags: RESET_POWER_ON,
+            sysclk: Cell::new(None),
         }
     }
 
@@ -177,9 +182,11 @@ impl Rcc {
             _ => 0,
         };
         self.regs.set(offset, (old & kept) | (new & !kept));
+        self.sysclk.set(None);
     }
 
     pub fn regs(&mut self) -> &mut RegFile {
+        self.sysclk.set(None);
         &mut self.regs
     }
 
@@ -227,13 +234,18 @@ impl Rcc {
 
     /// SYSCLK, from SW.
     pub fn sysclk(&self) -> u64 {
-        match self.regs.get(CFGR) & 7 {
+        if let Some(hz) = self.sysclk.get() {
+            return hz;
+        }
+        let hz = match self.regs.get(CFGR) & 7 {
             0 => self.hsi(),
             1 => CSI_HZ,
             2 => self.hse_hz,
             3 => self.pll_p(1),
             _ => self.hsi(),
-        }
+        };
+        self.sysclk.set(Some(hz));
+        hz
     }
 
     /// The divisor of a D1CPRE or HPRE field: 0xxx /1, then /2, /4 ... /512
