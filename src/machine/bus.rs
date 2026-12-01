@@ -4,6 +4,7 @@
 //! window, and the peripherals.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rax::isa::arm::common::cpu::AccessType;
@@ -53,6 +54,10 @@ pub struct Bus {
     /// Where the writes and the peripheral reads are counted.
     clock: Arc<Clock>,
     exclusive: Option<(u64, u8)>,
+    /// The regions of the last fetch and of the last data access, tried
+    /// first.
+    last_fetch: AtomicUsize,
+    last_data: AtomicUsize,
 }
 
 impl fmt::Debug for Bus {
@@ -98,6 +103,8 @@ impl Bus {
             periph,
             clock,
             exclusive: None,
+            last_fetch: AtomicUsize::new(0),
+            last_data: AtomicUsize::new(0),
         };
         bus.load(UID, &uid);
         bus.load(FLASH_SIZE_REG, &((FLASH_SIZE >> 10) as u16).to_le_bytes());
@@ -109,6 +116,30 @@ impl Bus {
             .iter()
             .enumerate()
             .find_map(|(i, r)| r.offset(address, len).map(|o| (i, o)))
+    }
+
+    /// [`Bus::region`], trying first the region `last` remembers, and
+    /// remembering the one found.
+    fn region_from(&self, last: &AtomicUsize, address: u64, len: usize) -> Option<(usize, usize)> {
+        let hint = last.load(Ordering::Relaxed);
+        if let Some(o) = self.regions.get(hint).and_then(|r| r.offset(address, len)) {
+            return Some((hint, o));
+        }
+        let found = self.region(address, len)?;
+        last.store(found.0, Ordering::Relaxed);
+        Some(found)
+    }
+
+    /// Copies `buf.len()` bytes of region `i` from offset `o`, the usual
+    /// sizes without a call.
+    fn copy_out(&self, i: usize, o: usize, buf: &mut [u8]) {
+        let bytes = &self.regions[i].bytes;
+        match buf.len() {
+            1 => buf[0] = bytes[o],
+            2 => buf.copy_from_slice(&bytes[o..o + 2]),
+            4 => buf.copy_from_slice(&bytes[o..o + 4]),
+            n => buf.copy_from_slice(&bytes[o..o + n]),
+        }
     }
 
     /// Writes `bytes` at `address` whatever the region (loading an image).
@@ -208,9 +239,19 @@ impl Bus {
 
 impl ArmMemory for Bus {
     fn read(&self, address: u64, buf: &mut [u8]) -> MemResult<()> {
-        match self.region(address, buf.len()) {
+        match self.region_from(&self.last_data, address, buf.len()) {
             Some((i, o)) => {
-                buf.copy_from_slice(&self.regions[i].bytes[o..o + buf.len()]);
+                self.copy_out(i, o, buf);
+                Ok(())
+            }
+            None => self.mmio_read(address, buf),
+        }
+    }
+
+    fn fetch(&self, address: u64, buf: &mut [u8]) -> MemResult<()> {
+        match self.region_from(&self.last_fetch, address, buf.len()) {
+            Some((i, o)) => {
+                self.copy_out(i, o, buf);
                 Ok(())
             }
             None => self.mmio_read(address, buf),
@@ -219,10 +260,16 @@ impl ArmMemory for Bus {
 
     fn write(&mut self, address: u64, data: &[u8]) -> MemResult<()> {
         Clock::count(&self.clock.writes);
-        match self.region(address, data.len()) {
+        match self.region_from(&self.last_data, address, data.len()) {
             Some((i, o)) => {
                 if self.regions[i].writable {
-                    self.regions[i].bytes[o..o + data.len()].copy_from_slice(data);
+                    let bytes = &mut self.regions[i].bytes;
+                    match data.len() {
+                        1 => bytes[o] = data[0],
+                        2 => bytes[o..o + 2].copy_from_slice(data),
+                        4 => bytes[o..o + 4].copy_from_slice(data),
+                        n => bytes[o..o + n].copy_from_slice(data),
+                    }
                     return Ok(());
                 }
                 let periph = self.periph.clone();

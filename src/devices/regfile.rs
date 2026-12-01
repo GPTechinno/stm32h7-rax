@@ -2,34 +2,43 @@
 //! not modelled further. The first access to each register is reported, to
 //! find what a firmware expects from a peripheral.
 
-use std::collections::{HashMap, HashSet};
-
+/// The registers, by offset / 4, grown as written; and whether each was
+/// accessed.
 #[derive(Default)]
 pub struct RegFile {
-    regs: HashMap<u32, u32>,
-    seen: HashSet<u32>,
+    regs: Vec<u32>,
+    seen: Vec<bool>,
 }
 
 impl RegFile {
     /// Registers with these reset values (offset, value), zero elsewhere.
     pub fn with(resets: &[(u32, u32)]) -> Self {
-        Self {
-            regs: resets.iter().copied().collect(),
-            seen: HashSet::new(),
+        let mut file = Self::default();
+        for &(offset, value) in resets {
+            file.set(offset, value);
         }
+        file
     }
 
     pub fn get(&self, offset: u32) -> u32 {
-        self.regs.get(&(offset & !3)).copied().unwrap_or(0)
+        self.regs.get((offset >> 2) as usize).copied().unwrap_or(0)
     }
 
     pub fn set(&mut self, offset: u32, value: u32) {
-        self.regs.insert(offset & !3, value);
+        let index = (offset >> 2) as usize;
+        if index >= self.regs.len() {
+            self.regs.resize(index + 1, 0);
+        }
+        self.regs[index] = value;
     }
 
     /// Whether this is the first access to the register at `offset`.
     pub fn first(&mut self, offset: u32) -> bool {
-        self.seen.insert(offset & !3)
+        let index = (offset >> 2) as usize;
+        if index >= self.seen.len() {
+            self.seen.resize(index + 1, false);
+        }
+        !std::mem::replace(&mut self.seen[index], true)
     }
 
     /// A read of `size` bytes at `offset`.
