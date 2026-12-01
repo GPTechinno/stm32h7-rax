@@ -18,9 +18,11 @@
 //! empties the FIFOs and clears OVR, the other flags waiting for IFCR. NSS
 //! driven by the SPI (SSOE) reaches the device: active from the first frame
 //! of a transfer to its end, and between frames with SSOM and MIDI above 1.
+//! TXDMAEN and RXDMAEN ask the DMA for frames on TXP and RXP while SPE is
+//! set.
 //!
 //! Not modelled: the bus timing (MBR, MSSI, MIDI as delays), slave mode,
-//! CRC, I2S, underrun and overrun, the mode fault.
+//! CRC, I2S, underrun, the mode fault.
 
 use std::collections::VecDeque;
 
@@ -193,13 +195,14 @@ impl Spi {
         }
     }
 
-    /// Whether the DMA is asked for a frame to transmit, or to read one.
+    /// Whether the DMA is asked for a frame to transmit, or to read one:
+    /// only while the SPI is enabled, TXP and RXP following the FIFOs then.
     pub fn tx_request(&self) -> bool {
-        self.cfg1 & TXDMAEN != 0 && self.sr() & TXP != 0
+        self.cr1 & SPE != 0 && self.cfg1 & TXDMAEN != 0 && self.sr() & TXP != 0
     }
 
     pub fn rx_request(&self) -> bool {
-        self.cfg1 & RXDMAEN != 0 && self.sr() & RXP != 0
+        self.cr1 & SPE != 0 && self.cfg1 & RXDMAEN != 0 && self.sr() & RXP != 0
     }
 
     /// Whether a full RX FIFO loses the frames received rather than holding
@@ -473,6 +476,16 @@ mod tests {
         // four frames read: four more go
         spi.read(RXDR, 4);
         assert_eq!(log.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn the_dma_is_asked_for_frames_only_while_the_spi_is_enabled() {
+        let (mut spi, _) = spi(1 << 17);
+        spi.write(CFG1, 4, TXDMAEN | 7);
+        spi.write(CR2, 4, 4);
+        assert!(!spi.tx_request(), "SPE clear");
+        spi.write(CR1, 4, SPE);
+        assert!(spi.tx_request());
     }
 
     #[test]
