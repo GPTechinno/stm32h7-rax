@@ -36,6 +36,7 @@ pub use bus::{FLASH_BASE, FLASH_SIZE};
 use crate::devices::eth::{DmaDone, DmaJob, RI, TI, fcs};
 use crate::devices::ltdc::Frame;
 use crate::devices::quadspi::NorFlash;
+use crate::devices::sdmmc::IdmaJob;
 use crate::devices::{Clock, Peripherals};
 
 /// Instructions between two looks at the peripherals.
@@ -588,6 +589,7 @@ impl Stm32h7 {
             let done = eth_dma(self.cpu.memory_mut(), job);
             self.periph().eth.dma_done(done);
         }
+        self.run_idma();
         if self.run_dma() {
             // what the DMA wrote may have started something
             let next = self.periph().update(self.now);
@@ -599,6 +601,30 @@ impl Stm32h7 {
             if !nvic.is_pending(irq) && !nvic.is_active(irq) {
                 nvic.set_pending(irq);
             }
+        }
+    }
+
+    /// Moves the data of the SDMMCs' IDMA between their cards and memory.
+    fn run_idma(&mut self) {
+        for index in 0..2 {
+            let Some(job) = self.periph().sdmmcs[index].idma_job() else {
+                continue;
+            };
+            let read = match job {
+                IdmaJob::ToMemory { address, data } => {
+                    let _ = self.cpu.memory_mut().write(u64::from(address), &data);
+                    None
+                }
+                IdmaJob::FromMemory { address, len } => {
+                    let mut data = vec![0; len];
+                    self.cpu
+                        .memory()
+                        .read(u64::from(address), &mut data)
+                        .ok()
+                        .map(|()| data)
+                }
+            };
+            self.periph().sdmmcs[index].idma_done(read);
         }
     }
 
