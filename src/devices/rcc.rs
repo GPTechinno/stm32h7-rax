@@ -1,5 +1,6 @@
 //! RCC and PWR: registers that keep what is written, with the ready flags
-//! following their enables at once (oscillators, PLLs, voltage scaling) and
+//! following their enables at once, up and down (oscillators, PLLs, voltage
+//! scaling; a read-modify-write does not keep them), and
 //! the clock tree computed from them (RM0399 section 8). The PLL source and
 //! dividers keep their value while their PLL runs, as the RCC ignores those
 //! writes. The reset flags (RSR, and C1_RSR for the Cortex-M7) are those of a
@@ -24,6 +25,18 @@ const CSR: u32 = 0x74;
 const RSR: u32 = 0xD0;
 const C1_RSR: u32 = 0x130;
 const RMVF: u32 = 1 << 16;
+/// CR's flags computed when read: HSIRDY, HSIDIVF, CSIRDY, HSI48RDY,
+/// D1CKRDY, D2CKRDY, HSERDY, PLL1RDY, PLL2RDY, PLL3RDY.
+const CR_READY: u32 = (1 << 2)
+    | (1 << 5)
+    | (1 << 8)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 17)
+    | (1 << 25)
+    | (1 << 27)
+    | (1 << 29);
 const CPURSTF: u32 = 1 << 17;
 const D1RSTF: u32 = 1 << 19;
 const D2RSTF: u32 = 1 << 20;
@@ -136,7 +149,15 @@ impl Rcc {
             return;
         }
         let old = self.regs.get(offset);
-        let new = super::regfile::sub_write(old, offset, size, value);
+        // the flags computed when read are not kept from a write, which a
+        // read-modify-write would otherwise freeze
+        let computed = match offset & !3 {
+            CR => CR_READY,
+            CFGR => 0x38,
+            BDCR | CSR => 1 << 1,
+            _ => 0,
+        };
+        let new = super::regfile::sub_write(old, offset, size, value) & !computed;
         let on = |n: u32| self.regs.get(CR) & (1 << (22 + 2 * n)) != 0;
         let kept = match offset & !3 {
             // PLLSRC with any PLL on, DIVMx with PLLx on
@@ -359,7 +380,15 @@ impl Pwr {
     }
 
     pub fn write(&mut self, offset: u32, size: u32, value: u32) {
-        self.regs.write(offset, size, value);
+        // CSR1 is read-only; the ready flags computed when read are not kept
+        let computed = match offset & !3 {
+            PWR_CSR1 => return,
+            PWR_CR3 => (1 << 16) | (1 << 26),
+            PWR_D3CR => 1 << 13,
+            _ => 0,
+        };
+        let word = super::regfile::sub_write(self.regs.get(offset), offset, size, value);
+        self.regs.set(offset, word & !computed);
     }
 
     pub fn regs(&mut self) -> &mut RegFile {
@@ -376,6 +405,51 @@ impl Default for Pwr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read-modify-write of the register at `offset`: `f` of what it reads.
+    fn modify(rcc: &mut Rcc, offset: u32, f: impl Fn(u32) -> u32) {
+        let value = f(rcc.read(offset, 4));
+        rcc.write(offset, 4, value);
+    }
+
+    #[test]
+    fn the_ready_flags_follow_their_enables_down_through_a_read_modify_write() {
+        let mut rcc = Rcc::new(8_000_000);
+        // a first program runs on PLL1 from the HSE
+        modify(&mut rcc, CR, |cr| cr | (1 << 16));
+        rcc.write(PLLCKSELR, 4, (1 << 4) | 2);
+        rcc.write(PLL1DIVR, 4, (1 << 9) | 119);
+        modify(&mut rcc, CR, |cr| cr | (1 << 24));
+        rcc.write(CFGR, 4, 3);
+        assert_eq!(
+            rcc.read(CR, 4) & ((1 << 25) | (1 << 17)),
+            (1 << 25) | (1 << 17)
+        );
+        assert_eq!(rcc.cpu_clock(), 480_000_000);
+        // the next one starts again from the HSI, the PLLs and the HSE off
+        rcc.write(CFGR, 4, 0);
+        modify(&mut rcc, CR, |cr| cr & 0xEAF6_ED7F);
+        assert_eq!(
+            rcc.read(CR, 4) & ((1 << 25) | (1 << 17)),
+            0,
+            "PLL1RDY, HSERDY"
+        );
+        assert_eq!(rcc.read(CFGR, 4) & 0x38, 0, "SWS: HSI");
+        // and programs PLL1 again
+        rcc.write(PLLCKSELR, 4, (4 << 4) | 2);
+        assert_eq!(rcc.read(PLLCKSELR, 4), (4 << 4) | 2);
+        modify(&mut rcc, CR, |cr| cr | (1 << 24));
+        assert_eq!(rcc.read(CR, 4) & (1 << 25), 1 << 25);
+        let mut pwr = Pwr::new();
+        let modify_pwr = |pwr: &mut Pwr, offset: u32, f: &dyn Fn(u32) -> u32| {
+            let value = f(pwr.read(offset, 4));
+            pwr.write(offset, 4, value);
+        };
+        modify_pwr(&mut pwr, PWR_CR3, &|cr3| cr3 | (1 << 24));
+        assert_ne!(pwr.read(PWR_CR3, 4) & (1 << 26), 0, "USB33RDY");
+        modify_pwr(&mut pwr, PWR_CR3, &|cr3| cr3 & !(1 << 24));
+        assert_eq!(pwr.read(PWR_CR3, 4) & (1 << 26), 0);
+    }
 
     #[test]
     fn the_reset_flags_read_at_both_addresses_until_rmvf_clears_them() {
