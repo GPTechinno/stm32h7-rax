@@ -1,12 +1,17 @@
-//! The chip: the Cortex-M7 on the bus, booted from an ELF image, run in
+//! The chip: the Cortex-M7 on the bus, booted from ELF or raw images, run in
 //! virtual time.
 //!
 //! Time advances by one cycle of the core clock (from the RCC) per
 //! instruction. While the core sleeps (WFI, WFE), time jumps to the next
-//! timer event or to the end of the run. Between slices of instructions the
-//! timers advance, their interrupt lines reach the NVIC (as levels: an
-//! interrupt is pended while its line is high and it is neither pending nor
-//! active), and the Ethernet DMA moves its frames.
+//! peripheral event, the next SysTick interrupt or the end of the run, and
+//! SysTick counts the cycles slept. An interrupt pending while PRIMASK masks
+//! it wakes the core, which takes it once PRIMASK is cleared. Between slices
+//! of instructions the timers advance, their interrupt lines reach the NVIC
+//! (as levels: an interrupt is pended while its line is high and it is
+//! neither pending nor active), and the Ethernet DMA moves its frames.
+//!
+//! SysTick counts the CPU clock (CLKSOURCE = 1) or the CPU clock divided by
+//! 8 (CLKSOURCE = 0); SYST_CALIB reads 0x3E8.
 //!
 //! A function of the firmware can run on the host instead
 //! ([`Stm32h7::host_function`]): its first calls run on the core, which
@@ -23,7 +28,7 @@ use goblin::elf::{Elf, program_header::PT_LOAD};
 use rax::isa::arm::common::cpu::{ArmCpu, CpuExit};
 use rax::isa::arm::common::memory::ArmMemory;
 use rax::isa::arm::cortex_m::ppb::CacheIdentification;
-use rax::isa::arm::cortex_m::{CortexMCpu, CortexMVariant};
+use rax::isa::arm::cortex_m::{CortexMCpu, CortexMVariant, SysTick};
 
 use bus::Bus;
 pub use bus::{FLASH_BASE, FLASH_SIZE};
@@ -35,6 +40,8 @@ use crate::devices::{Clock, Peripherals};
 
 /// Instructions between two looks at the peripherals.
 const SLICE: u32 = 256;
+/// CPU cycles per count of SysTick's external clock (CLKSOURCE = 0).
+const SYSTICK_DIVIDER: u64 = 8;
 /// Calls of a host function the core runs first, to measure its cycles (the
 /// fewest of them, an interrupt in one lengthening it) and check the host.
 const MEASURED: usize = 3;
@@ -104,6 +111,14 @@ pub struct Config {
     pub seed: u64,
 }
 
+/// An image to load: an ELF (its loadable segments, at their physical
+/// addresses), or raw bytes at an address.
+#[derive(Debug, Clone, Copy)]
+pub enum Image<'a> {
+    Elf(&'a [u8]),
+    Raw { address: u32, bytes: &'a [u8] },
+}
+
 /// Why a run stopped early.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -116,6 +131,10 @@ pub enum Event {
     /// outside its window. The board restarts the chip, keeping what its
     /// memories keep, with the flags of [`RESET_IWDG1`](crate::devices::rcc::RESET_IWDG1).
     WatchdogReset { pc: u32 },
+    /// The firmware requested a system reset (AIRCR.SYSRESETREQ). The board
+    /// resets the chip, [`Stm32h7::system_reset`] with
+    /// [`RESET_SOFTWARE`](crate::devices::rcc::RESET_SOFTWARE).
+    SystemReset { pc: u32 },
 }
 
 pub struct Stm32h7 {
@@ -132,12 +151,46 @@ pub struct Stm32h7 {
     pub asleep: u64,
     hosted: Vec<Hosted>,
     measuring: Option<Measuring>,
+    /// CPU cycles not yet counted by SysTick's external clock.
+    systick_cycles: u64,
+}
+
+/// Loads the loadable segments of `elf` at their physical addresses.
+fn load_elf(bus: &mut Bus, elf: &[u8]) -> Result<(), String> {
+    let image = Elf::parse(elf).map_err(|e| format!("ELF: {e}"))?;
+    for ph in image
+        .program_headers
+        .iter()
+        .filter(|ph| ph.p_type == PT_LOAD)
+    {
+        if ph.p_filesz == 0 {
+            continue;
+        }
+        let start = ph.p_offset as usize;
+        let bytes = elf
+            .get(start..start + ph.p_filesz as usize)
+            .ok_or("ELF: segment beyond the file")?;
+        if !bus.load(ph.p_paddr as u32, bytes) {
+            return Err(format!(
+                "ELF: segment of {} bytes at {:#010x} outside the memories",
+                bytes.len(),
+                ph.p_paddr
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Stm32h7 {
     /// The chip with `elf` loaded (its loadable segments, at their physical
     /// addresses), reset.
     pub fn new(cfg: Config, elf: &[u8]) -> Result<Self, String> {
+        Self::with_images(cfg, &[Image::Elf(elf)])
+    }
+
+    /// The chip with `images` loaded in order (a later one over an earlier
+    /// one), reset.
+    pub fn with_images(cfg: Config, images: &[Image]) -> Result<Self, String> {
         let clock = Arc::new(Clock::default());
         let flash = NorFlash::new(cfg.qspi_flash, cfg.qspi_dual);
         let periph = Arc::new(Mutex::new(Peripherals::new(
@@ -147,31 +200,25 @@ impl Stm32h7 {
             cfg.seed,
         )));
         let mut bus = Bus::new(periph.clone(), &cfg.external_ram, cfg.uid);
-        let image = Elf::parse(elf).map_err(|e| format!("ELF: {e}"))?;
-        for ph in image
-            .program_headers
-            .iter()
-            .filter(|ph| ph.p_type == PT_LOAD)
-        {
-            if ph.p_filesz == 0 {
-                continue;
-            }
-            let start = ph.p_offset as usize;
-            let bytes = elf
-                .get(start..start + ph.p_filesz as usize)
-                .ok_or("ELF: segment beyond the file")?;
-            if !bus.load(ph.p_paddr as u32, bytes) {
-                return Err(format!(
-                    "ELF: segment of {} bytes at {:#010x} outside the memories",
-                    bytes.len(),
-                    ph.p_paddr
-                ));
+        for image in images {
+            match *image {
+                Image::Elf(elf) => load_elf(&mut bus, elf)?,
+                Image::Raw { address, bytes } => {
+                    if !bus.load(address, bytes) {
+                        return Err(format!(
+                            "image of {} bytes at {address:#010x} outside the memories",
+                            bytes.len()
+                        ));
+                    }
+                }
             }
         }
         let mut cpu = CortexMCpu::new(CortexMVariant::CortexM7, Box::new(bus));
         cpu.set_floating_point(true);
         cpu.map_private_peripheral_bus(true);
         cpu.set_cache_identification(CACHES);
+        // only the ratio of the two clocks matters, the core counting cycles
+        *cpu.systick_mut() = SysTick::new(SYSTICK_DIVIDER, 1, 0x3E8);
         let mut machine = Self {
             cpu,
             periph,
@@ -184,17 +231,51 @@ impl Stm32h7 {
             asleep: 0,
             hosted: Vec::new(),
             measuring: None,
+            systick_cycles: 0,
         };
         machine.reset();
         Ok(machine)
     }
 
     /// Resets the core, which boots from the vector table at the boot
-    /// address (the reset value of VTOR).
+    /// address (the reset value of VTOR). The peripherals keep their state:
+    /// [`Stm32h7::system_reset`] resets them too.
     pub fn reset(&mut self) {
         self.cpu.set_initial_vtor(self.boot_address);
         self.cpu.reset();
+        self.systick_cycles = 0;
+        self.measuring = None;
         self.service();
+    }
+
+    /// A system reset, as by AIRCR.SYSRESETREQ, IWDG1 or the NRST pin: the
+    /// peripherals back to their reset state ([`Peripherals::reset`], adding
+    /// the reset flags `flags`, such as
+    /// [`RESET_SOFTWARE`](crate::devices::rcc::RESET_SOFTWARE)), then the
+    /// core. Every memory keeps its content, and virtual time goes on.
+    pub fn system_reset(&mut self, flags: u32) {
+        self.periph().reset(flags);
+        self.reset();
+    }
+
+    /// Writes `bytes` at `address` in any memory, the flash and the system
+    /// memory included, as loading an image does (the flash interface is not
+    /// involved); `false` if they do not fit in one memory. The core runs
+    /// what was placed after a reset.
+    pub fn load(&mut self, address: u32, bytes: &[u8]) -> bool {
+        self.periph().loading = true;
+        let loaded = self
+            .cpu
+            .memory_mut()
+            .write(u64::from(address), bytes)
+            .is_ok();
+        self.periph().loading = false;
+        loaded
+    }
+
+    /// The content of the internal flash (2 MB at [`FLASH_BASE`]).
+    pub fn flash(&self) -> Vec<u8> {
+        self.read_bytes(FLASH_BASE, FLASH_SIZE).unwrap_or_default()
     }
 
     pub fn periph(&self) -> MutexGuard<'_, Peripherals> {
@@ -313,6 +394,7 @@ impl Stm32h7 {
                 self.cpu.set_pc(lr);
                 self.now += cost * self.ps_per_cycle;
                 self.instructions += cost;
+                self.count_systick(cost, true);
                 true
             }
             None => {
@@ -335,6 +417,11 @@ impl Stm32h7 {
         let end = self.now.saturating_add(duration);
         while self.now < end {
             let target = self.next_event.map_or(end, |t| t.clamp(self.now + 1, end));
+            // the core counts SysTick's CPU clock itself, not its external one
+            let systick_external = {
+                let systick = self.cpu.systick();
+                systick.is_enabled() && !systick.uses_processor_clock()
+            };
             let mut slice = 0;
             while self.now < target && slice < SLICE {
                 let pc = self.pc();
@@ -347,10 +434,12 @@ impl Stm32h7 {
                 }
                 match self.cpu.step() {
                     Ok(CpuExit::Wfi | CpuExit::Wfe) => {
-                        let wake = target.max(self.now + self.ps_per_cycle);
-                        self.asleep += wake - self.now;
-                        self.now = wake;
-                        break;
+                        if self.masked_interrupt_pending() {
+                            self.cpu.wake();
+                        } else {
+                            self.sleep(target);
+                            break;
+                        }
                     }
                     Ok(CpuExit::Breakpoint(imm)) => return Some(Event::Breakpoint { pc, imm }),
                     Ok(_) => {}
@@ -364,6 +453,9 @@ impl Stm32h7 {
                 self.now += self.ps_per_cycle;
                 self.instructions += 1;
                 slice += 1;
+                if systick_external {
+                    self.count_systick(1, false);
+                }
                 self.clock
                     .now
                     .store(self.now, std::sync::atomic::Ordering::Relaxed);
@@ -372,11 +464,107 @@ impl Stm32h7 {
                 .now
                 .store(self.now, std::sync::atomic::Ordering::Relaxed);
             self.service();
+            if self.cpu.scb_mut().take_reset_request() {
+                return Some(Event::SystemReset { pc: self.pc() });
+            }
             if self.periph().iwdg.expired {
                 return Some(Event::WatchdogReset { pc: self.pc() });
             }
         }
         None
+    }
+
+    /// Counts `cycles` of the CPU clock on SysTick: on its external clock,
+    /// and on the CPU clock with `cpu_clock` (the core counts those of the
+    /// instructions it runs).
+    fn count_systick(&mut self, cycles: u64, cpu_clock: bool) {
+        let systick = self.cpu.systick_mut();
+        if !systick.is_enabled() {
+            return;
+        }
+        if systick.uses_processor_clock() {
+            if cpu_clock {
+                systick.tick(cycles);
+            }
+        } else {
+            self.systick_cycles += cycles;
+            let counted = self.systick_cycles - self.systick_cycles % SYSTICK_DIVIDER;
+            if counted > 0 {
+                systick.tick(counted);
+                self.systick_cycles -= counted;
+            }
+        }
+    }
+
+    /// CPU cycles until SysTick raises its interrupt, if it is to.
+    fn systick_interrupt_in(&self) -> Option<u64> {
+        let systick = self.cpu.systick();
+        if !systick.is_interrupt_enabled() {
+            return None;
+        }
+        let cycles = systick.cycles_until_tick()?;
+        Some(if systick.uses_processor_clock() {
+            cycles
+        } else {
+            cycles.saturating_sub(self.systick_cycles)
+        })
+    }
+
+    /// The core sleeps until `target` (at least a cycle), or until SysTick's
+    /// interrupt if sooner; SysTick counts the cycles slept.
+    fn sleep(&mut self, target: u64) {
+        let mut cycles = target
+            .saturating_sub(self.now)
+            .div_ceil(self.ps_per_cycle)
+            .max(1);
+        if let Some(systick) = self.systick_interrupt_in() {
+            cycles = cycles.min(systick.max(1));
+        }
+        let slept = cycles * self.ps_per_cycle;
+        self.asleep += slept;
+        self.now += slept;
+        self.count_systick(cycles, true);
+    }
+
+    /// Whether an interrupt waits that would preempt but for PRIMASK, which
+    /// wakes the core from WFI or WFE without being taken (the core wakes
+    /// by itself for those it takes).
+    fn masked_interrupt_pending(&self) -> bool {
+        let (nvic, scb) = (self.cpu.nvic(), self.cpu.scb());
+        let systick = self.cpu.systick().is_pending() || scb.is_systick_pending();
+        let pendsv = scb.is_pendsv_pending();
+        if !systick && !pendsv && !nvic.any_pending_enabled() {
+            return false;
+        }
+        let regs = self.cpu.export_regs();
+        if regs.primask & 1 == 0 {
+            return false;
+        }
+        let group = |priority: i32| {
+            if priority < 0 {
+                priority
+            } else {
+                priority - priority % (2 << scb.priority_group())
+            }
+        };
+        // the execution priority without PRIMASK: the running handler's (the
+        // highest of the active exceptions), BASEPRI, FAULTMASK
+        let mut current = 256;
+        let handler = (regs.xpsr & 0x1FF) as u16;
+        if handler != 0 {
+            current = group(i32::from(nvic.get_exception_priority(handler)));
+        }
+        if regs.basepri & 0xFF != 0 {
+            current = current.min(group((regs.basepri & 0xFF) as i32));
+        }
+        if regs.faultmask & 1 != 0 {
+            current = current.min(-1);
+        }
+        let preempts =
+            |exception: u16| group(i32::from(nvic.get_exception_priority(exception))) < current;
+        (systick && preempts(15))
+            || (pendsv && preempts(14))
+            || nvic.pending_enabled().any(|irq| preempts(irq + 16))
     }
 
     /// Advances the peripherals, raises their interrupts, runs the DMA.
@@ -634,6 +822,167 @@ mod tests {
             seed: 1,
         };
         Stm32h7::new(config, &elf(0x0800_0000, &image)).unwrap()
+    }
+
+    fn config() -> Config {
+        Config {
+            hse_hz: 25_000_000,
+            uid: [0; 12],
+            external_ram: Vec::new(),
+            qspi_flash: Vec::new(),
+            qspi_dual: false,
+            boot_address: 0x0800_0000,
+            seed: 1,
+        }
+    }
+
+    /// MOVW and MOVT of `value` into `rd`.
+    fn mov32(code: &mut Vec<u16>, rd: u16, value: u32) {
+        for (op, imm) in [(0xF240u16, value as u16), (0xF2C0, (value >> 16) as u16)] {
+            code.push(op | ((imm >> 1) & 0x400) | (imm >> 12));
+            code.push((((imm >> 8) & 7) << 12) | (rd << 8) | (imm & 0xFF));
+        }
+    }
+
+    const WFI: u16 = 0xBF30;
+    const CPSID_I: u16 = 0xB672;
+    const CPSIE_I: u16 = 0xB662;
+    const SPIN: u16 = 0xE7FE; // b .
+    const BX_LR: u16 = 0x4770;
+    const MARK: u32 = 0x2400_0004;
+    /// The breakpoint of the faults' handler.
+    const FAULTED: u32 = 0xEE;
+
+    /// A flash image: the vector table (the initial SP, `main` at reset,
+    /// `systick` for SysTick, a BKPT for the others), then the code.
+    fn program(main: &[u16], systick: &[u16]) -> Vec<u8> {
+        let base = 0x0800_0040u32;
+        let handler = base + 2 * main.len() as u32;
+        let fault = handler + 2 * systick.len() as u32;
+        let mut vectors = [fault | 1; 16];
+        vectors[0] = 0x2402_0000;
+        vectors[1] = base | 1;
+        vectors[15] = handler | 1;
+        let mut image: Vec<u8> = vectors.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fault_handler = [0xBE00 | FAULTED as u16, SPIN];
+        for half in main.iter().chain(systick).chain(&fault_handler) {
+            image.extend_from_slice(&half.to_le_bytes());
+        }
+        image
+    }
+
+    /// SysTick's handler: counts its interrupts at [`COUNTER`].
+    fn count_ticks() -> Vec<u16> {
+        let mut code = Vec::new();
+        mov32(&mut code, 0, COUNTER);
+        code.extend([0x6801, 0x3101, 0x6001, BX_LR]); // ldr r1, [r0]; adds r1, #1; str r1, [r0]
+        code
+    }
+
+    /// Starts SysTick: its interrupt every `period` counts, with `csr`.
+    fn start_systick(code: &mut Vec<u16>, period: u32, csr: u16) {
+        mov32(code, 0, 0xE000_E010);
+        mov32(code, 1, period - 1);
+        code.extend([0x6041, 0x2100, 0x6081]); // str r1, [r0, #4]; movs r1, #0; str r1, [r0, #8]
+        code.extend([0x2100 | csr, 0x6001]); // movs r1, #csr; str r1, [r0]
+    }
+
+    fn chip_running(image: &[u8]) -> Stm32h7 {
+        Stm32h7::with_images(
+            config(),
+            &[Image::Raw {
+                address: FLASH_BASE,
+                bytes: image,
+            }],
+        )
+        .unwrap()
+    }
+
+    /// The SysTick interrupts in 1 ms of a program waiting for them, asleep
+    /// (WFI) or not, on the CPU clock (64 MHz from the HSI after reset) or
+    /// on an eighth of it.
+    fn ticks_in_a_millisecond(csr: u16, asleep: bool) -> u32 {
+        let mut main = Vec::new();
+        start_systick(&mut main, 1000, csr);
+        main.extend(if asleep { [WFI, 0xE7FD] } else { [SPIN, SPIN] });
+        let mut chip = chip_running(&program(&main, &count_ticks()));
+        assert!(chip.run_for(PS_PER_S / 1000).is_none());
+        counter(&chip)
+    }
+
+    #[test]
+    fn systick_counts_while_the_core_sleeps() {
+        assert!((63..=64).contains(&ticks_in_a_millisecond(7, true)));
+        assert!((63..=64).contains(&ticks_in_a_millisecond(7, false)));
+        // the external clock: the CPU clock divided by 8
+        assert!((7..=8).contains(&ticks_in_a_millisecond(3, true)));
+        assert!((7..=8).contains(&ticks_in_a_millisecond(3, false)));
+    }
+
+    #[test]
+    fn an_interrupt_masked_by_primask_wakes_the_core_without_being_taken() {
+        let mut main = vec![CPSID_I];
+        start_systick(&mut main, 1000, 7);
+        main.push(WFI);
+        // MARK = the interrupts taken at the wake + 100
+        mov32(&mut main, 0, COUNTER);
+        mov32(&mut main, 2, MARK);
+        main.extend([0x6801, 0x3164, 0x6011]); // ldr r1, [r0]; adds r1, #100; str r1, [r2]
+        main.extend([CPSIE_I, SPIN]);
+        let mut chip = chip_running(&program(&main, &count_ticks()));
+        assert!(chip.run_for(PS_PER_S / 1000).is_none());
+        assert_eq!(chip.read_u32(MARK), Some(100));
+        assert!(counter(&chip) > 0, "taken once PRIMASK is cleared");
+    }
+
+    #[test]
+    fn a_system_reset_keeps_the_memories() {
+        // counts its boots at COUNTER, then requests a system reset
+        let mut main = Vec::new();
+        mov32(&mut main, 0, COUNTER);
+        main.extend([0x6801, 0x3101, 0x6001]);
+        mov32(&mut main, 0, 0xE000_ED0C);
+        mov32(&mut main, 1, 0x05FA_0004);
+        main.extend([0x6001, SPIN]);
+        let mut chip = chip_running(&program(&main, &[]));
+        chip.write_u32(0x5802_0014, 0x00FF); // GPIOA ODR
+        assert!(matches!(
+            chip.run_for(PS_PER_S),
+            Some(Event::SystemReset { .. })
+        ));
+        assert_eq!(counter(&chip), 1);
+        chip.periph().gpio[0].input = 0x8000;
+        chip.system_reset(crate::devices::rcc::RESET_SOFTWARE);
+        {
+            let p = chip.periph();
+            assert_eq!(p.gpio[0].odr, 0, "the peripherals are reset");
+            assert_eq!(p.gpio[0].input, 0x8000, "the board's levels are kept");
+            let flags = crate::devices::rcc::RESET_POWER_ON | crate::devices::rcc::RESET_SOFTWARE;
+            assert_eq!(p.rcc.reset_flags(), flags);
+        }
+        assert!(matches!(
+            chip.run_for(PS_PER_S),
+            Some(Event::SystemReset { .. })
+        ));
+        assert_eq!(counter(&chip), 2);
+    }
+
+    #[test]
+    fn images_are_loaded_in_the_flash() {
+        let image = program(&[SPIN], &[]);
+        let mut chip = chip_running(&image);
+        assert_eq!(chip.flash()[..image.len()], image[..]);
+        assert!(chip.load(FLASH_BASE + 0x4_0000, b"firmware"));
+        assert_eq!(&chip.flash()[0x4_0000..0x4_0008], b"firmware");
+        assert!(chip.load(0x2400_1000, b"ram"));
+        assert!(
+            !chip.load(0x5802_0014, &[1, 0, 0, 0]),
+            "not the peripherals"
+        );
+        assert_eq!(chip.periph().gpio[0].odr, 0);
+        // the firmware's writes do not program the flash
+        chip.write_u32(FLASH_BASE + 0x4_0000, 0);
+        assert_eq!(&chip.flash()[0x4_0000..0x4_0008], b"firmware");
     }
 
     fn counter(chip: &Stm32h7) -> u32 {

@@ -27,6 +27,7 @@ const D2RSTF: u32 = 1 << 20;
 const BORRSTF: u32 = 1 << 21;
 const PINRSTF: u32 = 1 << 22;
 const PORRSTF: u32 = 1 << 23;
+const SFT1RSTF: u32 = 1 << 24;
 const IWDG1RSTF: u32 = 1 << 26;
 
 /// The reset flags of a power-on.
@@ -35,6 +36,9 @@ pub const RESET_POWER_ON: u32 = CPURSTF | D1RSTF | D2RSTF | BORRSTF | PINRSTF | 
 pub const RESET_PIN: u32 = CPURSTF | PINRSTF;
 /// Those of a reset by IWDG1, which also pulls NRST.
 pub const RESET_IWDG1: u32 = CPURSTF | PINRSTF | IWDG1RSTF;
+/// Those of a system reset requested by the Cortex-M7 (AIRCR.SYSRESETREQ),
+/// which also pulls NRST.
+pub const RESET_SOFTWARE: u32 = CPURSTF | PINRSTF | SFT1RSTF;
 
 const HSI_HZ: u64 = 64_000_000;
 const CSI_HZ: u64 = 4_000_000;
@@ -62,6 +66,17 @@ impl Rcc {
             hse_hz: u64::from(hse_hz),
             reset_flags: RESET_POWER_ON,
         }
+    }
+
+    /// The HSE crystal or oscillator, Hz.
+    pub fn hse_hz(&self) -> u32 {
+        self.hse_hz as u32
+    }
+
+    /// Takes the backup domain's control (BDCR: the LSE, the RTC clock) from
+    /// `before`, the RCC before a system reset, which leaves it alone.
+    pub fn keep_backup_domain(&mut self, before: &Rcc) {
+        self.regs.set(BDCR, before.regs.get(BDCR));
     }
 
     /// The reset flags RSR reads.

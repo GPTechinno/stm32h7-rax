@@ -5,7 +5,7 @@ core (its `feat/cortex-m7-fp-data` branch, our additions not upstream yet: the P
 memory, the Floating-point Extension (FPv5-D16), the reset value of VTOR), around it the memory map and the peripheral models of the
 STM32H747's Cortex-M7 (RM0399). Board emulators build on it: they give it the external memories, the
 QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, and see the GPIO levels, the
-Ethernet frames and the LTDC's picture.
+internal flash, the Ethernet frames and the LTDC's picture.
 
 ## Building
 
@@ -30,12 +30,18 @@ let event = chip.run_for(1_000_000_000); // picoseconds: 1 ms
 ```
 
 `Stm32h7::new` loads the loadable segments of an ELF at their physical addresses (the flash, the
-RAMs) and resets the core, which boots from the vector table at the boot address. `run_for` runs in
-virtual time: one cycle of the core clock, computed from the RCC registers, per instruction; while the
-core sleeps (WFI, WFE) time jumps to the next timer event. `periph()` gives the peripherals (GPIO
-inputs and outputs, the QSPI flash bytes, the Ethernet frames, the device on the DSI link, `log` and
-`trace` for the accesses); `ltdc_frame` composes the LTDC's picture from its frame buffers in memory;
-`rtt_read` reads a SEGGER RTT up buffer (defmt).
+RAMs) and resets the core, which boots from the vector table at the boot address;
+`Stm32h7::with_images` loads ELF and raw images (`Image::Elf`, `Image::Raw`) in order. `load` writes
+bytes in any memory, the internal flash included, before a reset; `flash` returns the internal flash.
+`run_for` runs in virtual time: one cycle of the core clock, computed from the RCC registers, per
+instruction; while the core sleeps (WFI, WFE) time jumps to the next peripheral event or SysTick
+interrupt. It stops early with an `Event`: a breakpoint, a fault, a watchdog reset or a system reset
+requested by the firmware (AIRCR.SYSRESETREQ), after which the board calls `system_reset` with the
+reset's flags (`devices::rcc::RESET_SOFTWARE`, `RESET_IWDG1`, `RESET_PIN`): the peripherals and the
+core reset, the memories kept. `periph()` gives the peripherals (GPIO inputs and outputs, the QSPI
+flash bytes, the Ethernet frames, the device on the DSI link, `log` and `trace` for the accesses);
+`ltdc_frame` composes the LTDC's picture from its frame buffers in memory; `rtt_read` reads a SEGGER
+RTT up buffer (defmt).
 
 ## Model
 
@@ -44,6 +50,8 @@ inputs and outputs, the QSPI flash bytes, the Ethernet frames, the device on the
 | Memories | flash (2 MB, written only by loading), ITCM, DTCM, AXI SRAM, SRAM1-4, backup SRAM, system memory with the unique ID and the flash size, external RAMs |
 | RCC, PWR | registers kept, ready flags following their enables, PLL source and dividers protected while their PLL runs, the clock tree (SYSCLK, CPU, AHB, APB timer clocks, the LTDC's PLL3 R) computed from them; the reset flags (RSR, C1_RSR) of a power-on until the board sets those of another reset, cleared by RMVF |
 | GPIO A-K | modes, outputs (ODR, BSRR), alternate functions; inputs from the board |
+| SysTick | the CPU clock (CLKSOURCE = 1) or the CPU clock divided by 8, counting the cycles the core sleeps; SYST_CALIB 0x3E8 |
+| Sleep | WFI and WFE wake on a pending interrupt PRIMASK masks, which is taken once PRIMASK is cleared |
 | TIM1-8, 12-17 | up-counting from the kernel clock and prescaler, update and compare flags, one interrupt line each (TIM1 and TIM8 without) |
 | RNG | always ready, xorshift words |
 | IWDG1 | the watchdog's counter on the 32 kHz LSI through its prescaler, reloads, window, unlock key; when it runs out (or a reload comes outside the window) `run_for` stops with `Event::WatchdogReset`, for the board to restart the chip |

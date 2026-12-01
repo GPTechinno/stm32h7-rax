@@ -147,6 +147,9 @@ impl Bus {
         let fail = || unmapped(address, len, AccessType::Write);
         let address32 = u32::try_from(address).map_err(|_| fail())?;
         let mut p = self.periph.lock().map_err(|_| fail())?;
+        if p.loading {
+            return Err(fail());
+        }
         let mut done = 0;
         while done < data.len() {
             let size = match data.len() - done {
@@ -184,7 +187,7 @@ impl ArmMemory for Bus {
         match self.region(address, data.len()) {
             Some((i, o)) => {
                 let region = &mut self.regions[i];
-                if region.writable {
+                if region.writable || self.periph.lock().is_ok_and(|p| p.loading) {
                     region.bytes[o..o + data.len()].copy_from_slice(data);
                 }
                 // the flash is programmed through its interface, not written

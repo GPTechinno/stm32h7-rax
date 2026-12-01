@@ -80,6 +80,7 @@ const FMC_BASE: u32 = 0x5200_4000;
 const QUADSPI_BASE: u32 = 0x5200_5000;
 const EXTI_BASE: u32 = 0x5800_0000;
 const SYSCFG_BASE: u32 = 0x5800_0400;
+const RTC_BASE: u32 = 0x5800_4000;
 const IWDG1_BASE: u32 = 0x5800_4800;
 const GPIO_BASE: u32 = 0x5802_0000;
 const GPIO_PORTS: usize = 11;
@@ -122,6 +123,9 @@ pub struct Peripherals {
     pub log: Vec<String>,
     /// Accesses in this range of addresses (start, end) are all logged.
     pub trace: Option<(u32, u32)>,
+    /// The board is loading memory: writes reach the flash and the system
+    /// memory directly, not the peripherals.
+    pub(crate) loading: bool,
 }
 
 impl Peripherals {
@@ -150,7 +154,34 @@ impl Peripherals {
             other: BTreeMap::new(),
             log: Vec::new(),
             trace: None,
+            loading: false,
         }
+    }
+
+    /// A system reset: every peripheral back to its reset state but the
+    /// backup domain (BDCR, the RTC and its backup registers), with what the
+    /// board attached kept (the QSPI flash, the PHY and the frames the chip
+    /// sent, the device on the DSI link, the input levels), and the reset
+    /// flags `flags` added to those the firmware did not clear.
+    pub fn reset(&mut self, flags: u32) {
+        let empty = NorFlash::new(Vec::new(), false);
+        let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
+        std::mem::swap(&mut fresh.quadspi.flash, &mut self.quadspi.flash);
+        std::mem::swap(&mut fresh.rng, &mut self.rng);
+        fresh.eth.phy = self.eth.phy.take();
+        fresh.eth.outgoing = std::mem::take(&mut self.eth.outgoing);
+        fresh.dsi.device = self.dsi.device.take();
+        for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
+            new.input = old.input;
+        }
+        fresh.rcc.keep_backup_domain(&self.rcc);
+        fresh.rcc.set_reset_flags(self.rcc.reset_flags() | flags);
+        if let Some(rtc) = self.other.remove(&RTC_BASE) {
+            fresh.other.insert(RTC_BASE, rtc);
+        }
+        fresh.log = std::mem::take(&mut self.log);
+        fresh.trace = self.trace;
+        *self = fresh;
     }
 
     /// Advances the timers, the LTDC and the watchdog to `now`; returns the
