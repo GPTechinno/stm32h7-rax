@@ -16,6 +16,7 @@ const PLLCFGR: u32 = 0x2C;
 const PLL1DIVR: u32 = 0x30;
 const PLL2DIVR: u32 = 0x38;
 const PLL3DIVR: u32 = 0x40;
+const D2CCIP2R: u32 = 0x54;
 const BDCR: u32 = 0x70;
 const CSR: u32 = 0x74;
 const RSR: u32 = 0xD0;
@@ -42,6 +43,7 @@ pub const RESET_SOFTWARE: u32 = CPURSTF | PINRSTF | SFT1RSTF;
 
 const HSI_HZ: u64 = 64_000_000;
 const CSI_HZ: u64 = 4_000_000;
+const LSE_HZ: u64 = 32_768;
 
 pub struct Rcc {
     regs: RegFile,
@@ -238,6 +240,36 @@ impl Rcc {
     /// The AXI and AHB clock, `rcc_hclk`.
     pub fn hclk(&self) -> u64 {
         self.cpu_clock() / Self::ahb_divisor(self.regs.get(D1CFGR))
+    }
+
+    /// The clock of APB1 (`apb2`: of APB2) in D2, `rcc_pclk1` or `rcc_pclk2`.
+    pub fn pclk(&self, apb2: bool) -> u64 {
+        let field = self.regs.get(D2CFGR) >> if apb2 { 8 } else { 4 };
+        self.hclk() / Self::apb_divisor(field)
+    }
+
+    /// The output Q of PLL `n` (1 to 3), 0 when off or not enabled in
+    /// PLLCFGR (DIVQxEN).
+    pub fn pll_q(&self, n: u32) -> u64 {
+        if self.regs.get(PLLCFGR) & (1 << (17 + 3 * (n - 1))) == 0 {
+            return 0;
+        }
+        self.pll_output(n, 16)
+    }
+
+    /// The kernel clock of USART2/3 and UART4/5/7/8 (`apb2`: of USART1/6),
+    /// from D2CCIP2R: its APB clock, PLL2 Q, PLL3 Q, HSI, CSI or LSE.
+    pub fn usart_clock(&self, apb2: bool) -> u64 {
+        let sel = (self.regs.get(D2CCIP2R) >> if apb2 { 3 } else { 0 }) & 7;
+        match sel {
+            0 => self.pclk(apb2),
+            1 => self.pll_q(2),
+            2 => self.pll_q(3),
+            3 => self.hsi(),
+            4 => CSI_HZ,
+            5 => LSE_HZ,
+            _ => 0,
+        }
     }
 
     /// The timer clock of APB1 (`apb2`: of APB2): the APB clock, doubled

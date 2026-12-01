@@ -18,6 +18,7 @@ pub mod rcc;
 pub mod regfile;
 pub mod rng;
 pub mod tim;
+pub mod usart;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use rcc::{Pwr, Rcc};
 use regfile::RegFile;
 use rng::Rng;
 use tim::Timer;
+use usart::Usart;
 
 /// The virtual time in picoseconds, and the PC of the instruction running,
 /// shared by the machine with the peripherals.
@@ -72,6 +74,18 @@ const TIMERS: [(u32, bool, bool, Option<u16>); 14] = [
     (0x4001_4000, false, true, Some(116)), // TIM15
     (0x4001_4400, false, true, Some(117)), // TIM16
     (0x4001_4800, false, true, Some(118)), // TIM17
+];
+
+/// The USARTs and UARTs 1 to 8: base address, on APB2, interrupt line.
+const USARTS: [(u32, bool, u16); 8] = [
+    (0x4001_1000, true, 37),  // USART1
+    (0x4000_4400, false, 38), // USART2
+    (0x4000_4800, false, 39), // USART3
+    (0x4000_4C00, false, 52), // UART4
+    (0x4000_5000, false, 53), // UART5
+    (0x4001_1400, true, 71),  // USART6
+    (0x4000_7800, false, 82), // UART7
+    (0x4000_7C00, false, 83), // UART8
 ];
 
 const DSI_BASE: u32 = 0x5000_0000;
@@ -126,6 +140,8 @@ pub struct Peripherals {
     pub eth: Eth,
     pub ltdc: Ltdc,
     pub dsi: Dsi,
+    /// USART1 to UART8, indexed from 0: see [`Peripherals::usart`].
+    pub usarts: Vec<Usart>,
     /// The other blocks of 1 KB, by base address.
     pub other: BTreeMap<u32, RegFile>,
     /// First accesses to registers not modelled, and the traced accesses.
@@ -161,6 +177,7 @@ impl Peripherals {
             eth: Eth::new(),
             ltdc: Ltdc::new(),
             dsi: Dsi::new(),
+            usarts: USARTS.iter().map(|_| Usart::new()).collect(),
             other: BTreeMap::new(),
             log: Vec::new(),
             trace: None,
@@ -172,8 +189,8 @@ impl Peripherals {
     /// backup domain (BDCR, the RTC and its backup registers), with what the
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
     /// sent, the device on the DSI link, the GPIO watcher and the input
-    /// levels), the internal flash's option bytes, and the reset flags
-    /// `flags` added to those the firmware did not clear.
+    /// levels, the USARTs' devices), the internal flash's option bytes, and
+    /// the reset flags `flags` added to those the firmware did not clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -183,6 +200,9 @@ impl Peripherals {
         fresh.eth.outgoing = std::mem::take(&mut self.eth.outgoing);
         fresh.dsi.device = self.dsi.device.take();
         fresh.gpio_watcher = self.gpio_watcher.take();
+        for (new, old) in fresh.usarts.iter_mut().zip(&mut self.usarts) {
+            new.device = old.device.take();
+        }
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
         }
@@ -205,6 +225,11 @@ impl Peripherals {
         let ltdc = self.ltdc.update(now, self.rcc.ltdc_clock());
         let iwdg = self.iwdg.update(now);
         let flash = self.flash.update(now);
+        let mut usarts = Vec::new();
+        for (usart, &(_, apb2, _)) in self.usarts.iter_mut().zip(USARTS.iter()) {
+            usart.set_clock(self.rcc.usart_clock(apb2));
+            usarts.extend(usart.update(now));
+        }
         self.timers
             .iter_mut()
             .filter_map(|t| {
@@ -214,6 +239,7 @@ impl Peripherals {
             .chain(ltdc)
             .chain(iwdg)
             .chain(flash)
+            .chain(usarts)
             .min()
     }
 
@@ -238,6 +264,13 @@ impl Peripherals {
             lines.push(IRQ_LTDC);
         }
         lines.extend(self.exti.irq_lines());
+        lines.extend(
+            self.usarts
+                .iter()
+                .zip(USARTS.iter())
+                .filter(|(u, _)| u.irq())
+                .map(|(_, &(_, _, irq))| irq),
+        );
         lines
     }
 
@@ -295,6 +328,22 @@ impl Peripherals {
         ));
     }
 
+    /// USART or UART `n` (1 to 8).
+    pub fn usart(&mut self, n: usize) -> &mut Usart {
+        &mut self.usarts[n - 1]
+    }
+
+    /// The USART at `address`, its kernel clock set.
+    fn usart_at(&mut self, address: u32) -> Option<&mut Usart> {
+        let i = USARTS
+            .iter()
+            .position(|&(base, ..)| (base..base + 0x400).contains(&address))?;
+        let clock = self.rcc.usart_clock(USARTS[i].1);
+        let usart = &mut self.usarts[i];
+        usart.set_clock(clock);
+        Some(usart)
+    }
+
     fn timer(address: u32) -> Option<usize> {
         TIMERS
             .iter()
@@ -337,6 +386,9 @@ impl Peripherals {
         let now = self.clock.now();
         if let Some(i) = Self::timer(address) {
             return Some(self.timers[i].read(address & 0x3FF, size, now));
+        }
+        if let Some(usart) = self.usart_at(address) {
+            return Some(usart.read(address & 0x3FF, size, now));
         }
         Some(match address {
             a if (DSI_BASE..DSI_BASE + 0x1000).contains(&a) => self.dsi.read(a - DSI_BASE, size),
@@ -396,6 +448,10 @@ impl Peripherals {
         let now = self.clock.now();
         if let Some(i) = Self::timer(address) {
             self.timers[i].write(address & 0x3FF, size, value, now);
+            return true;
+        }
+        if let Some(usart) = self.usart_at(address) {
+            usart.write(address & 0x3FF, size, value, now);
             return true;
         }
         match address {
