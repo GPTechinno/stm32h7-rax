@@ -152,10 +152,31 @@ pub struct Stm32h7 {
     pub instructions: u64,
     /// Time spent asleep, picoseconds.
     pub asleep: u64,
+    /// Time skipped in busy waits, picoseconds.
+    pub waited: u64,
     hosted: Vec<Hosted>,
     measuring: Option<Measuring>,
     /// CPU cycles not yet counted by SysTick's external clock.
     systick_cycles: u64,
+    skip_busy_waits: bool,
+    /// The last look at the core, its PC apart for a quick test, and the
+    /// instructions run then.
+    look: Option<Look>,
+    look_pc: u32,
+    look_instructions: u64,
+}
+
+/// The core's state and the bus's counts, to know a loop that only waits:
+/// back at the same PC with the same registers, nothing written and no
+/// peripheral read meanwhile, only an interrupt can change its course.
+#[derive(PartialEq, Eq)]
+struct Look {
+    pc: u32,
+    /// R0-R12, MSP, PSP, LR, xPSR, CONTROL, PRIMASK, FAULTMASK, BASEPRI,
+    /// FPSCR.
+    registers: [u32; 22],
+    writes: u64,
+    peripheral_reads: u64,
 }
 
 /// Loads the loadable segments of `elf` at their physical addresses.
@@ -202,7 +223,7 @@ impl Stm32h7 {
             flash,
             cfg.seed,
         )));
-        let mut bus = Bus::new(periph.clone(), &cfg.external_ram, cfg.uid);
+        let mut bus = Bus::new(periph.clone(), clock.clone(), &cfg.external_ram, cfg.uid);
         for image in images {
             match *image {
                 Image::Elf(elf) => load_elf(&mut bus, elf)?,
@@ -235,6 +256,11 @@ impl Stm32h7 {
             hosted: Vec::new(),
             measuring: None,
             systick_cycles: 0,
+            waited: 0,
+            skip_busy_waits: false,
+            look: None,
+            look_pc: u32::MAX,
+            look_instructions: 0,
         };
         machine.reset();
         Ok(machine)
@@ -248,6 +274,8 @@ impl Stm32h7 {
         self.cpu.reset();
         self.systick_cycles = 0;
         self.measuring = None;
+        self.look = None;
+        self.look_pc = u32::MAX;
         self.service();
     }
 
@@ -437,6 +465,11 @@ impl Stm32h7 {
                 self.clock
                     .pc
                     .store(pc, std::sync::atomic::Ordering::Relaxed);
+                if pc == self.look_pc && self.busy_waiting() {
+                    let waited = self.wait(target);
+                    self.waited += waited;
+                    break;
+                }
                 if !self.hosted.is_empty() && self.hosted_call(pc) {
                     slice += 1;
                     continue;
@@ -473,6 +506,9 @@ impl Stm32h7 {
                 .now
                 .store(self.now, std::sync::atomic::Ordering::Relaxed);
             self.service();
+            if self.skip_busy_waits {
+                self.take_look();
+            }
             if self.cpu.scb_mut().take_reset_request() {
                 return Some(Event::SystemReset { pc: self.pc() });
             }
@@ -522,6 +558,13 @@ impl Stm32h7 {
     /// The core sleeps until `target` (at least a cycle), or until SysTick's
     /// interrupt if sooner; SysTick counts the cycles slept.
     fn sleep(&mut self, target: u64) {
+        let slept = self.wait(target);
+        self.asleep += slept;
+    }
+
+    /// Time goes to `target` (at least a cycle), or to SysTick's interrupt
+    /// if sooner, SysTick counting the cycles; returns the time waited.
+    fn wait(&mut self, target: u64) -> u64 {
         let mut cycles = target
             .saturating_sub(self.now)
             .div_ceil(self.ps_per_cycle)
@@ -529,10 +572,64 @@ impl Stm32h7 {
         if let Some(systick) = self.systick_interrupt_in() {
             cycles = cycles.min(systick.max(1));
         }
-        let slept = cycles * self.ps_per_cycle;
-        self.asleep += slept;
-        self.now += slept;
+        let waited = cycles * self.ps_per_cycle;
+        self.now += waited;
         self.count_systick(cycles, true);
+        waited
+    }
+
+    /// Skips the loops that only wait for an interrupt (`on`): a loop back
+    /// at the same PC with the same registers, having written nothing and
+    /// read no peripheral, lets time go to the next peripheral event or
+    /// SysTick interrupt at once, as WFI does (a `HAL_Delay` polling its
+    /// tick count in memory). Off by default.
+    pub fn set_skip_busy_waits(&mut self, on: bool) {
+        self.skip_busy_waits = on;
+        self.look = None;
+        self.look_pc = u32::MAX;
+    }
+
+    fn current_look(&self) -> Look {
+        let r = self.cpu.export_regs();
+        let mut registers = [0; 22];
+        registers[..13].copy_from_slice(&r.r);
+        registers[13..].copy_from_slice(&[
+            r.msp,
+            r.psp,
+            r.lr,
+            r.xpsr,
+            r.control,
+            r.primask,
+            r.faultmask,
+            r.basepri,
+            r.fpscr,
+        ]);
+        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        Look {
+            pc: self.pc(),
+            registers,
+            writes: count(&self.clock.writes),
+            peripheral_reads: count(&self.clock.peripheral_reads),
+        }
+    }
+
+    fn take_look(&mut self) {
+        let look = self.current_look();
+        self.look_pc = look.pc;
+        self.look = Some(look);
+        self.look_instructions = self.instructions;
+    }
+
+    /// Back at the PC of the last look: whether the core is in a loop that
+    /// only waits; else the look is taken again here.
+    fn busy_waiting(&mut self) -> bool {
+        if self.instructions > self.look_instructions
+            && self.look.as_ref() == Some(&self.current_look())
+        {
+            return true;
+        }
+        self.take_look();
+        false
     }
 
     /// Whether an interrupt waits that would preempt but for PRIMASK, which
@@ -979,6 +1076,40 @@ mod tests {
         // the external clock: the CPU clock divided by 8
         assert!((7..=8).contains(&ticks_in_a_millisecond(3, true)));
         assert!((7..=8).contains(&ticks_in_a_millisecond(3, false)));
+    }
+
+    /// A program waiting for 50 SysTick interrupts of 1 ms by polling their
+    /// count in memory, then stopping at a BKPT: (virtual time, instructions
+    /// run).
+    fn delay_50_ms(skip: bool) -> (u64, u64) {
+        let mut main = Vec::new();
+        start_systick(&mut main, 64_000, 7);
+        mov32(&mut main, 0, COUNTER);
+        // ldr r1, [r0]; cmp r1, #50; bne .-4; bkpt #2
+        main.extend([0x6801, 0x2932, 0xD1FC, 0xBE02]);
+        let mut chip = chip_running(&program(&main, &count_ticks()));
+        chip.set_skip_busy_waits(skip);
+        let event = chip.run_for(PS_PER_S);
+        assert!(
+            matches!(event, Some(Event::Breakpoint { imm: 2, .. })),
+            "{event:?}"
+        );
+        assert_eq!(counter(&chip), 50);
+        (chip.now(), chip.instructions)
+    }
+
+    #[test]
+    fn a_busy_wait_is_skipped_to_the_next_interrupt() {
+        let (time, instructions) = delay_50_ms(false);
+        let (skipped_time, skipped_instructions) = delay_50_ms(true);
+        let ms = PS_PER_S / 1000;
+        assert!((50 * ms..51 * ms).contains(&time));
+        assert!(
+            time.abs_diff(skipped_time) < ms / 100,
+            "{time} {skipped_time}"
+        );
+        assert!(instructions > 1_000_000);
+        assert!(skipped_instructions < 2_000, "{skipped_instructions}");
     }
 
     #[test]

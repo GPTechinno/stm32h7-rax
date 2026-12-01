@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use rax::isa::arm::common::cpu::AccessType;
 use rax::isa::arm::common::memory::{ArmMemory, MemResult, MemoryError, MmioHandler};
 
-use crate::devices::Peripherals;
 use crate::devices::flash::FlashOp;
+use crate::devices::{Clock, Peripherals};
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
 pub const FLASH_SIZE: usize = 2 << 20;
@@ -50,6 +50,8 @@ impl Region {
 pub struct Bus {
     regions: Vec<Region>,
     periph: Arc<Mutex<Peripherals>>,
+    /// Where the writes and the peripheral reads are counted.
+    clock: Arc<Clock>,
     exclusive: Option<(u64, u8)>,
 }
 
@@ -71,8 +73,13 @@ fn unmapped(address: u64, size: usize, access: AccessType) -> MemoryError {
 
 impl Bus {
     /// The on-chip memories, the external RAMs (base, bytes) and the
-    /// peripherals.
-    pub fn new(periph: Arc<Mutex<Peripherals>>, external: &[(u32, usize)], uid: [u8; 12]) -> Self {
+    /// peripherals, counting the accesses on `clock`.
+    pub fn new(
+        periph: Arc<Mutex<Peripherals>>,
+        clock: Arc<Clock>,
+        external: &[(u32, usize)],
+        uid: [u8; 12],
+    ) -> Self {
         let mut regions: Vec<Region> = MEMORIES
             .iter()
             .map(|&(base, size, writable)| Region {
@@ -89,6 +96,7 @@ impl Bus {
         let mut bus = Self {
             regions,
             periph,
+            clock,
             exclusive: None,
         };
         bus.load(UID, &uid);
@@ -115,6 +123,7 @@ impl Bus {
     }
 
     fn mmio_read(&self, address: u64, buf: &mut [u8]) -> MemResult<()> {
+        Clock::count(&self.clock.peripheral_reads);
         let len = buf.len();
         let fail = || unmapped(address, len, AccessType::Read);
         let address32 = u32::try_from(address).map_err(|_| fail())?;
@@ -209,6 +218,7 @@ impl ArmMemory for Bus {
     }
 
     fn write(&mut self, address: u64, data: &[u8]) -> MemResult<()> {
+        Clock::count(&self.clock.writes);
         match self.region(address, data.len()) {
             Some((i, o)) => {
                 if self.regions[i].writable {

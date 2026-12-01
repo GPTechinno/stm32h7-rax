@@ -52,11 +52,15 @@ use tim::Timer;
 use usart::Usart;
 
 /// The virtual time in picoseconds, and the PC of the instruction running,
-/// shared by the machine with the peripherals.
+/// shared by the machine with the peripherals; and the bus's counts of
+/// writes and of peripheral reads, by which the machine knows a loop that
+/// only waits.
 #[derive(Default)]
 pub struct Clock {
     pub now: AtomicU64,
     pub pc: AtomicU32,
+    pub writes: AtomicU64,
+    pub peripheral_reads: AtomicU64,
 }
 
 impl Clock {
@@ -66,6 +70,12 @@ impl Clock {
 
     pub fn pc(&self) -> u32 {
         self.pc.load(Ordering::Relaxed)
+    }
+
+    /// Counts one more on `counter`, which only the machine's thread
+    /// changes.
+    pub fn count(counter: &AtomicU64) {
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 }
 
