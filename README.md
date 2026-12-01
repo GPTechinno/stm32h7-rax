@@ -4,8 +4,9 @@ STM32H7 SoC emulator in Rust. The Cortex-M7 is [rax](https://github.com/Georges7
 core (its `feat/cortex-m7-fp-data` branch, our additions not upstream yet: the Private Peripheral Bus as
 memory, the Floating-point Extension (FPv5-D16), the reset value of VTOR), around it the memory map and the peripheral models of the
 STM32H747's Cortex-M7 (RM0399). Board emulators build on it: they give it the external memories, the
-QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, and see the GPIO levels, the
-internal flash, the Ethernet frames and the LTDC's picture.
+QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, the input pin levels, and see
+the GPIO outputs (told of each change), the internal flash, the Ethernet frames and the LTDC's
+picture.
 
 ## Building
 
@@ -39,10 +40,10 @@ while the core sleeps (WFI, WFE) time jumps to the next peripheral event or SysT
 stops early with an `Event`: a breakpoint, a fault, a watchdog reset or a system reset requested by
 the firmware (AIRCR.SYSRESETREQ), after which the board calls `system_reset` with the reset's flags
 (`devices::rcc::RESET_SOFTWARE`, `RESET_IWDG1`, `RESET_PIN`): the peripherals and the core reset, the
-memories kept. `periph()` gives the peripherals (GPIO inputs and outputs, the QSPI flash bytes, the
-Ethernet frames, the device on the DSI link, `log` and `trace` for the accesses); `ltdc_frame`
-composes the LTDC's picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up
-buffer (defmt).
+memories kept. `periph()` gives the peripherals (GPIO inputs, `set_input` for an input with its EXTI
+edge, a `GpioWatcher` told of each output change, the QSPI flash bytes, the Ethernet frames, the
+device on the DSI link, `log` and `trace` for the accesses); `ltdc_frame` composes the LTDC's
+picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffer (defmt).
 
 ## Model
 
@@ -50,7 +51,8 @@ buffer (defmt).
 |---|---|
 | Memories | flash (2 MB, programmed through its interface or by loading), ITCM, DTCM, AXI SRAM, SRAM1-4, backup SRAM, system memory with the unique ID and the flash size, external RAMs |
 | RCC, PWR | registers kept, ready flags following their enables, PLL source and dividers protected while their PLL runs, the clock tree (SYSCLK, CPU, AHB, APB timer clocks, the LTDC's PLL3 R) computed from them; the reset flags (RSR, C1_RSR) of a power-on until the board sets those of another reset, cleared by RMVF |
-| GPIO A-K | modes, outputs (ODR, BSRR), alternate functions; inputs from the board |
+| GPIO A-K | modes, outputs (ODR, BSRR), alternate functions; inputs from the board (`set_input` for an edge); each change of an output, or a pin becoming one, told to the board's `GpioWatcher` at the write |
+| EXTI, SYSCFG | lines 0-15 on the pin of the port SYSCFG_EXTICR selects: rising and falling edges (RTSR1, FTSR1), SWIER1, pending in C1PR1 while unmasked in C1IMR1, the interrupt lines of EXTI0-4, EXTI9_5 and EXTI15_10 |
 | FLASH | two banks of 1 MB, eight sectors of 128 KB: the CR1/2 and OPTCR keys (a wrong or second key locks until reset), 256-bit flash words gathered in the write buffer while PG is set (FW pads with ones), sector and bank erases, QW and BSY held for the typical durations by PSIZE (`flash.timing`), EOP and its interrupt, WRPERR, PGSERR, STRBERR, INCERR and CCR; option bytes (`flash.option_bytes`, RDP level 0 by default, kept across resets) changed by OPTSTART from the `_PRG` registers, which ignore writes while OPTCR is locked, and MER |
 | SysTick | the CPU clock (CLKSOURCE = 1) or the CPU clock divided by 8, counting the cycles the core sleeps; SYST_CALIB 0x3E8 |
 | Sleep | WFI and WFE wake on a pending interrupt PRIMASK masks, which is taken once PRIMASK is cleared |

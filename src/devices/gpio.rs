@@ -1,5 +1,6 @@
 //! GPIO ports: the board drives the input levels, and sees the output
-//! levels and the alternate functions.
+//! levels (told of each change by a [`GpioWatcher`]) and the alternate
+//! functions.
 
 use super::regfile::{sub_read, sub_write};
 
@@ -13,6 +14,14 @@ const BSRR: u32 = 0x18;
 const LCKR: u32 = 0x1C;
 const AFRL: u32 = 0x20;
 const AFRH: u32 = 0x24;
+
+/// What the board is told of the pins.
+pub trait GpioWatcher: Send {
+    /// Pin `pin` of port `port` (A = 0), an output, now drives `level`:
+    /// its output level changed, or it became an output. `now` is the
+    /// virtual time of the write, picoseconds.
+    fn output(&mut self, port: u8, pin: u8, level: bool, now: u64);
+}
 
 pub struct Gpio {
     pub moder: u32,
@@ -60,7 +69,14 @@ impl Gpio {
         }
     }
 
-    fn idr(&self) -> u32 {
+    /// The pins in output mode, and the levels they drive.
+    pub fn driven(&self) -> (u32, u32) {
+        let outputs = (0..16).fold(0, |m, pin| m | (u32::from(self.mode(pin) == 1) << pin));
+        (outputs, self.odr & outputs)
+    }
+
+    /// The levels of the 16 pins, as IDR reads them.
+    pub fn levels(&self) -> u32 {
         (0..16).fold(0, |idr, pin| idr | (u32::from(self.level(pin)) << pin))
     }
 
@@ -70,7 +86,7 @@ impl Gpio {
             OTYPER => self.otyper,
             OSPEEDR => self.ospeedr,
             PUPDR => self.pupdr,
-            IDR => self.idr(),
+            IDR => self.levels(),
             ODR => self.odr,
             LCKR => self.lckr,
             AFRL => self.afr[0],

@@ -7,6 +7,7 @@
 
 pub mod dsi;
 pub mod eth;
+pub mod exti;
 pub mod flash;
 pub mod fmc;
 pub mod gpio;
@@ -24,9 +25,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use dsi::Dsi;
 use eth::Eth;
+use exti::Exti;
 use flash::Flash;
 use fmc::Fmc;
-use gpio::Gpio;
+use gpio::{Gpio, GpioWatcher};
 use iwdg::Iwdg;
 use ltdc::Ltdc;
 use quadspi::{NorFlash, Quadspi};
@@ -100,6 +102,8 @@ pub const IRQ_LTDC: u16 = 88;
 
 /// SYSCFG_CCCSR: READY (bit 8) follows EN (bit 0).
 const SYSCFG_CCCSR: u32 = 0x20;
+/// SYSCFG_EXTICR1-4: the port of each EXTI line, 4 bits each.
+const SYSCFG_EXTICR: u32 = 0x08;
 
 pub struct Peripherals {
     pub clock: Arc<Clock>,
@@ -107,10 +111,12 @@ pub struct Peripherals {
     pub pwr: Pwr,
     pub flash: Flash,
     pub syscfg: RegFile,
-    pub exti: RegFile,
+    pub exti: Exti,
     pub hsem: RegFile,
     pub dbgmcu: RegFile,
     pub gpio: Vec<Gpio>,
+    /// Told of each change of an output pin's level, at the write making it.
+    pub gpio_watcher: Option<Box<dyn GpioWatcher>>,
     /// Indexed like `TIMERS`.
     pub timers: Vec<Timer>,
     pub rng: Rng,
@@ -139,10 +145,11 @@ impl Peripherals {
             pwr: Pwr::new(),
             flash: Flash::default(),
             syscfg: RegFile::default(),
-            exti: RegFile::default(),
+            exti: Exti::new(),
             hsem: RegFile::default(),
             dbgmcu: RegFile::with(&[(0, IDCODE)]),
             gpio: (0..GPIO_PORTS).map(Gpio::new).collect(),
+            gpio_watcher: None,
             timers: TIMERS
                 .iter()
                 .map(|&(_, wide, apb2, _)| Timer::new(wide, apb2))
@@ -164,9 +171,9 @@ impl Peripherals {
     /// A system reset: every peripheral back to its reset state but the
     /// backup domain (BDCR, the RTC and its backup registers), with what the
     /// board attached kept (the QSPI flash, the PHY and the frames the chip
-    /// sent, the device on the DSI link, the input levels), the internal
-    /// flash's option bytes, and the reset flags `flags` added to those the
-    /// firmware did not clear.
+    /// sent, the device on the DSI link, the GPIO watcher and the input
+    /// levels), the internal flash's option bytes, and the reset flags
+    /// `flags` added to those the firmware did not clear.
     pub fn reset(&mut self, flags: u32) {
         let empty = NorFlash::new(Vec::new(), false);
         let mut fresh = Peripherals::new(self.clock.clone(), self.rcc.hse_hz(), empty, 1);
@@ -175,6 +182,7 @@ impl Peripherals {
         fresh.eth.phy = self.eth.phy.take();
         fresh.eth.outgoing = std::mem::take(&mut self.eth.outgoing);
         fresh.dsi.device = self.dsi.device.take();
+        fresh.gpio_watcher = self.gpio_watcher.take();
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
         }
@@ -229,7 +237,50 @@ impl Peripherals {
         if self.ltdc.irq() {
             lines.push(IRQ_LTDC);
         }
+        lines.extend(self.exti.irq_lines());
         lines
+    }
+
+    /// Drives input pin `pin` of port `port` (A = 0) at `level`, as the board
+    /// does: its edge reaches EXTI. (Writing `gpio[port].input` sets the
+    /// levels without edges.)
+    pub fn set_input(&mut self, port: usize, pin: u32, level: bool) {
+        let gpio = &mut self.gpio[port];
+        let before = (gpio.levels(), gpio.driven());
+        if level {
+            gpio.input |= 1 << pin;
+        } else {
+            gpio.input &= !(1 << pin);
+        }
+        self.pins_changed(port, before.0, before.1);
+    }
+
+    /// The port SYSCFG_EXTICR gives EXTI line `line`.
+    fn exti_port(&self, line: u32) -> usize {
+        let exticr = self.syscfg.get(SYSCFG_EXTICR + 4 * (line / 4));
+        ((exticr >> (4 * (line % 4))) & 0xF) as usize
+    }
+
+    /// After a change of port `port`, whose pins were at `levels` and drove
+    /// `driven` (outputs, levels): the edges reach EXTI, and the outputs
+    /// changed the GPIO watcher.
+    fn pins_changed(&mut self, port: usize, levels: u32, driven: (u32, u32)) {
+        let now_levels = self.gpio[port].levels();
+        let (outputs, out) = self.gpio[port].driven();
+        for line in (0..16).filter(|l| (levels ^ now_levels) & (1 << l) != 0) {
+            if self.exti_port(line) == port {
+                self.exti.edge(line, now_levels & (1 << line) != 0);
+            }
+        }
+        let changed = (outputs & !driven.0) | (outputs & driven.0 & (out ^ driven.1));
+        if changed != 0
+            && let Some(watcher) = self.gpio_watcher.as_mut()
+        {
+            let now = self.clock.now();
+            for pin in (0..16u8).filter(|p| changed & (1 << p) != 0) {
+                watcher.output(port as u8, pin, out & (1 << pin) != 0, now);
+            }
+        }
     }
 
     /// The Cortex-M7 clock, Hz.
@@ -380,7 +431,10 @@ impl Peripherals {
             }
             a if (GPIO_BASE..GPIO_BASE + 0x400 * GPIO_PORTS as u32).contains(&a) => {
                 let port = ((a - GPIO_BASE) / 0x400) as usize;
-                self.gpio[port].write(a & 0x3FF, size, value)
+                let gpio = &mut self.gpio[port];
+                let before = (gpio.levels(), gpio.driven());
+                gpio.write(a & 0x3FF, size, value);
+                self.pins_changed(port, before.0, before.1);
             }
             a if (RCC_BASE..RCC_BASE + 0x400).contains(&a) => {
                 self.rcc.write(a - RCC_BASE, size, value)
@@ -412,5 +466,68 @@ impl Peripherals {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct Recorder(Arc<Mutex<Vec<(u8, u8, bool)>>>);
+
+    impl GpioWatcher for Recorder {
+        fn output(&mut self, port: u8, pin: u8, level: bool, _now: u64) {
+            self.0.lock().unwrap().push((port, pin, level));
+        }
+    }
+
+    fn peripherals() -> Peripherals {
+        let flash = NorFlash::new(Vec::new(), false);
+        Peripherals::new(Arc::new(Clock::default()), 8_000_000, flash, 1)
+    }
+
+    #[test]
+    fn input_edges_reach_exti_on_the_port_exticr_selects() {
+        let mut p = peripherals();
+        p.write(SYSCFG_BASE + 0x08, 4, 0x1); // EXTICR1: line 0 on port B
+        p.write(SYSCFG_BASE + 0x10, 4, 0x4 << 8); // EXTICR3: line 10 on port E
+        p.write(EXTI_BASE, 4, 1 << 10); // RTSR1
+        p.write(EXTI_BASE + 0x04, 4, (1 << 0) | (1 << 10)); // FTSR1
+        p.write(EXTI_BASE + 0x80, 4, 0xFFC0_0000 | (1 << 0) | (1 << 10)); // C1IMR1
+        p.set_input(1, 0, true);
+        assert!(p.irq_lines().is_empty(), "a rising edge, not selected");
+        p.set_input(0, 0, false);
+        p.set_input(1, 0, false);
+        assert_eq!(p.irq_lines(), [exti::IRQ_EXTI0]);
+        p.write(EXTI_BASE + 0x88, 4, 1); // C1PR1
+        p.set_input(0, 0, true);
+        p.set_input(0, 0, false);
+        assert!(p.irq_lines().is_empty(), "port A is not line 0's");
+        p.set_input(4, 10, true);
+        assert_eq!(p.irq_lines(), [exti::IRQ_EXTI15_10]);
+        assert_eq!(
+            p.read(GPIO_BASE + 0x1000 + 0x10, 4),
+            Some(1 << 10),
+            "GPIOE IDR"
+        );
+    }
+
+    #[test]
+    fn the_watcher_sees_each_change_of_an_output() {
+        let mut p = peripherals();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        p.gpio_watcher = Some(Box::new(Recorder(seen.clone())));
+        const GPIOC: u32 = GPIO_BASE + 0x800;
+        p.write(GPIOC + 0x18, 4, 1 << 3); // BSRR: PC3 set while analog
+        p.write(GPIOC, 4, 0xFFFF_FF7F); // MODER: PC3 an output
+        p.write(GPIOC + 0x18, 4, 1 << (16 + 3));
+        p.write(GPIOC + 0x18, 4, 1 << (16 + 3));
+        p.write(GPIOC + 0x14, 4, 1 << 3); // ODR
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(2, 3, true), (2, 3, false), (2, 3, true)]
+        );
     }
 }
