@@ -134,6 +134,10 @@ pub struct Usart {
     clock_hz: u64,
     /// The last time seen, picoseconds.
     now: u64,
+    /// Until then `update` has nothing to do: its next event is ahead and
+    /// no frame waits to start; 0 once a register, the input or the clock
+    /// changes.
+    quiet_until: u64,
     pub device: Option<Box<dyn UartDevice>>,
 }
 
@@ -164,13 +168,17 @@ impl Usart {
             rto_at: None,
             clock_hz: 0,
             now: 0,
+            quiet_until: 0,
             device: None,
         }
     }
 
     /// The kernel clock, Hz, from the RCC.
     pub fn set_clock(&mut self, hz: u64) {
-        self.clock_hz = hz;
+        if hz != self.clock_hz {
+            self.clock_hz = hz;
+            self.quiet_until = 0;
+        }
     }
 
     /// The baud rate, 0 without a clock or with BRR below 16.
@@ -251,6 +259,7 @@ impl Usart {
             self.incoming_start = start;
         }
         self.incoming.extend(frames);
+        self.quiet_until = 0;
     }
 
     /// Frames from the board still to arrive.
@@ -296,6 +305,9 @@ impl Usart {
         if self.is_idle() {
             return None;
         }
+        if now < self.quiet_until {
+            return self.next_event();
+        }
         self.start_shifting(self.now);
         loop {
             self.schedule_arrival();
@@ -318,7 +330,17 @@ impl Usart {
                 }
             }
         }
-        self.next_event()
+        let next = self.next_event();
+        let frame_waits = self.shifting.is_none()
+            && !self.tx.is_empty()
+            && self.enabled(TE)
+            && self.frame_time().is_some();
+        self.quiet_until = if frame_waits {
+            0
+        } else {
+            next.unwrap_or(u64::MAX)
+        };
+        next
     }
 
     /// Whether a frame's start bit is on the receive line at `at`: one from
@@ -488,6 +510,7 @@ impl Usart {
             _ => {}
         }
         self.start_shifting(self.now);
+        self.quiet_until = 0;
     }
 
     /// UE cleared: what was under way is dropped and the flags reset.
@@ -635,6 +658,45 @@ mod tests {
         let answered = frame + 100 * US + 2 * frame;
         assert_eq!(usart.read(RDR, 4, answered), 0x7F);
         assert_eq!(usart.read(RDR, 4, answered), 0x7D);
+    }
+
+    #[test]
+    fn updates_between_events_change_nothing() {
+        // the same traffic on two USARTs updated every microsecond, the
+        // second one never skipping an update
+        let traffic = |usart: &mut Usart, t: u64| match t {
+            0 => {
+                usart.write(CR2, 4, RTOEN, 0);
+                usart.write(RTOR, 4, 50, 0);
+                usart.write(CR1, 4, UE | TE | RE | IDLEIE, 0);
+                usart.write(TDR, 4, 0x31, 0);
+                usart.write(TDR, 4, 0x32, 0);
+                usart.receive_at(10 * US, &[0x55, 0x66]);
+            }
+            700 => usart.write(TDR, 4, 0x33, 700 * US),
+            900 => usart.receive(&[0x77]),
+            1300 => {
+                usart.write(ICR, 4, IDLE | RTOF, 1300 * US);
+                usart.set_clock(60_000_000);
+            }
+            1310 => usart.write(TDR, 4, 0x34, 1310 * US),
+            _ => {}
+        };
+        let (mut quick, mut full) = (usart(0), usart(0));
+        for t in 0..3000 {
+            traffic(&mut quick, t);
+            traffic(&mut full, t);
+            let a = quick.update(t * US);
+            full.quiet_until = 0;
+            let b = full.update(t * US);
+            assert_eq!(a, b, "next event at {t} µs");
+            assert_eq!(quick.isr(), full.isr(), "ISR at {t} µs");
+            if t % 400 == 399 {
+                let rdr = quick.read(RDR, 4, t * US);
+                full.quiet_until = 0;
+                assert_eq!(rdr, full.read(RDR, 4, t * US), "RDR at {t} µs");
+            }
+        }
     }
 
     #[test]

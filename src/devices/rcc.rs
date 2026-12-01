@@ -68,6 +68,8 @@ pub struct Rcc {
     reset_flags: u32,
     /// SYSCLK, kept until a register changes.
     sysclk: Cell<Option<u64>>,
+    /// The kernel clocks of the USARTs (APB1's, APB2's), kept so too.
+    usart_clocks: Cell<[Option<u64>; 2]>,
 }
 
 impl Rcc {
@@ -87,7 +89,14 @@ impl Rcc {
             hse_hz: u64::from(hse_hz),
             reset_flags: RESET_POWER_ON,
             sysclk: Cell::new(None),
+            usart_clocks: Cell::new([None; 2]),
         }
+    }
+
+    /// The clocks kept, forgotten as a register changes.
+    fn forget_clocks(&self) {
+        self.sysclk.set(None);
+        self.usart_clocks.set([None; 2]);
     }
 
     /// The HSE crystal or oscillator, Hz.
@@ -182,11 +191,11 @@ impl Rcc {
             _ => 0,
         };
         self.regs.set(offset, (old & kept) | (new & !kept));
-        self.sysclk.set(None);
+        self.forget_clocks();
     }
 
     pub fn regs(&mut self) -> &mut RegFile {
-        self.sysclk.set(None);
+        self.forget_clocks();
         &mut self.regs
     }
 
@@ -295,6 +304,17 @@ impl Rcc {
     /// The kernel clock of USART2/3 and UART4/5/7/8 (`apb2`: of USART1/6),
     /// from D2CCIP2R: its APB clock, PLL2 Q, PLL3 Q, HSI, CSI or LSE.
     pub fn usart_clock(&self, apb2: bool) -> u64 {
+        let mut kept = self.usart_clocks.get();
+        if let Some(hz) = kept[usize::from(apb2)] {
+            return hz;
+        }
+        let hz = self.usart_clock_now(apb2);
+        kept[usize::from(apb2)] = Some(hz);
+        self.usart_clocks.set(kept);
+        hz
+    }
+
+    fn usart_clock_now(&self, apb2: bool) -> u64 {
         let sel = (self.regs.get(D2CCIP2R) >> if apb2 { 3 } else { 0 }) & 7;
         match sel {
             0 => self.pclk(apb2),
