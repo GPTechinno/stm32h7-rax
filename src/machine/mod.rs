@@ -908,6 +908,8 @@ fn eth_dma(memory: &mut dyn ArmMemory, job: DmaJob) -> DmaDone {
 
     if let Some((list, entries, mut next)) = job.tx {
         let mut frame = Vec::new();
+        // the checksum insertion the frame's first descriptor asks
+        let mut cic = 0;
         for _ in 0..entries {
             let desc = list + 16 * next;
             let Some(tdes3) = word(memory, desc + 12) else {
@@ -926,9 +928,11 @@ fn eth_dma(memory: &mut dyn ArmMemory, job: DmaJob) -> DmaDone {
             }
             if tdes3 & FD != 0 {
                 frame.clear();
+                cic = (tdes3 >> 16) & 3;
             }
             frame.extend_from_slice(&bytes);
             if tdes3 & LD != 0 {
+                crate::devices::eth::insert_checksums(&mut frame, cic);
                 done.sent.push(std::mem::take(&mut frame));
             }
             let _ = memory.write(u64::from(desc + 12), &(tdes3 & (FD | LD)).to_le_bytes());

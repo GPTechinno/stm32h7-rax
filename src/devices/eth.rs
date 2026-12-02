@@ -5,10 +5,11 @@
 //!
 //! Descriptors are the 16-byte normal descriptors (RM0399 section 58.10):
 //! TX read format TDES0 buffer 1, TDES2 buffer 1 length and IOC, TDES3 OWN,
-//! FD, LD; RX read format RDES0 buffer 1, RDES3 OWN, IOC, BUF1V; RX
+//! FD, LD, CIC (the checksums the MAC inserts: IPv4 header, TCP, UDP and
+//! ICMP over IPv4 and IPv6); RX read format RDES0 buffer 1, RDES3 OWN, IOC, BUF1V; RX
 //! write-back RDES3 FD, LD and the packet length, which counts the 4-byte
 //! FCS the MAC keeps on type frames (CST clear). Not modelled: buffer 2,
-//! context descriptors, checksum offload, the MTL queues, the MMC counters
+//! context descriptors, the RX checksum checks, the MTL queues, the MMC counters
 //! (they keep what is written), descriptor skip lengths.
 
 use std::collections::VecDeque;
@@ -275,4 +276,136 @@ pub fn fcs(frame: &[u8]) -> [u8; 4] {
         }
     }
     (!crc).to_le_bytes()
+}
+
+/// The one's complement sum of `data` as 16-bit big-endian words, added to
+/// `sum`.
+fn ones_sum(data: &[u8], mut sum: u32) -> u32 {
+    let (words, rest) = data.as_chunks::<2>();
+    for w in words {
+        sum += u32::from(u16::from_be_bytes(*w));
+    }
+    if let [last] = rest {
+        sum += u32::from(*last) << 8;
+    }
+    sum
+}
+
+fn fold(mut sum: u32) -> u16 {
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Inserts the checksums of an Ethernet frame as the MAC does for a TX
+/// descriptor's CIC: 1 the IPv4 header's, 2 that and the TCP, UDP or ICMP
+/// one over the payload with the pseudo-header's sum already in its field,
+/// 3 those with the pseudo-header summed by the MAC.
+pub fn insert_checksums(frame: &mut [u8], cic: u32) {
+    if cic == 0 || frame.len() < 14 {
+        return;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let ip = 14;
+    let (protocol, header_len, payload_len, pseudo) = match ethertype {
+        0x0800 if frame.len() >= ip + 20 => {
+            let header_len = usize::from(frame[ip] & 0xF) * 4;
+            let total = usize::from(u16::from_be_bytes([frame[ip + 2], frame[ip + 3]]));
+            if header_len < 20 || frame.len() < ip + total.max(header_len) {
+                return;
+            }
+            frame[ip + 10..ip + 12].fill(0);
+            let sum = fold(ones_sum(&frame[ip..ip + header_len], 0));
+            frame[ip + 10..ip + 12].copy_from_slice(&sum.to_be_bytes());
+            let protocol = frame[ip + 9];
+            let payload = total - header_len;
+            let mut pseudo = ones_sum(&frame[ip + 12..ip + 20], 0);
+            pseudo += u32::from(protocol) + payload as u32;
+            (protocol, header_len, payload, pseudo)
+        }
+        0x86DD if frame.len() >= ip + 40 => {
+            let payload = usize::from(u16::from_be_bytes([frame[ip + 4], frame[ip + 5]]));
+            if frame.len() < ip + 40 + payload {
+                return;
+            }
+            let protocol = frame[ip + 6];
+            let mut pseudo = ones_sum(&frame[ip + 8..ip + 40], 0);
+            pseudo += u32::from(protocol) + payload as u32;
+            (protocol, 40, payload, pseudo)
+        }
+        _ => return,
+    };
+    if cic < 2 {
+        return;
+    }
+    // where the checksum sits in the transport header, and whether the
+    // pseudo-header counts
+    let (at, with_pseudo) = match protocol {
+        6 => (16, true),
+        17 => (6, true),
+        1 => (2, false),
+        58 => (2, true),
+        _ => return,
+    };
+    let start = ip + header_len;
+    let segment = &mut frame[start..start + payload_len];
+    if segment.len() < at + 2 {
+        return;
+    }
+    let initial = if cic == 3 {
+        segment[at..at + 2].fill(0);
+        if with_pseudo { pseudo } else { 0 }
+    } else {
+        0
+    };
+    let mut sum = fold(ones_sum(segment, initial));
+    // UDP sends a checksum of 0 as all ones
+    if protocol == 17 && sum == 0 {
+        sum = 0xFFFF;
+    }
+    segment[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    /// A TCP SYN from 10.0.2.15:52234 to 10.0.2.2:3333, its checksums left at
+    /// zero.
+    fn syn() -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 20 + 20];
+        f[12..14].copy_from_slice(&[0x08, 0x00]);
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&40u16.to_be_bytes());
+        f[22] = 64;
+        f[23] = 6;
+        f[26..30].copy_from_slice(&[10, 0, 2, 15]);
+        f[30..34].copy_from_slice(&[10, 0, 2, 2]);
+        let t = 34;
+        f[t..t + 2].copy_from_slice(&52234u16.to_be_bytes());
+        f[t + 2..t + 4].copy_from_slice(&3333u16.to_be_bytes());
+        f[t + 12] = 5 << 4;
+        f[t + 13] = 0x02;
+        f[t + 14..t + 16].copy_from_slice(&1024u16.to_be_bytes());
+        f
+    }
+
+    /// The sum of a header or segment with its checksum is all ones.
+    fn verifies(data: &[u8], initial: u32) -> bool {
+        fold(ones_sum(data, initial)) == 0
+    }
+
+    #[test]
+    fn the_mac_inserts_the_ipv4_and_tcp_checksums() {
+        let mut f = syn();
+        insert_checksums(&mut f, 3);
+        assert!(verifies(&f[14..34], 0), "IPv4 header");
+        let pseudo = ones_sum(&f[26..34], 0) + 6 + 20;
+        assert!(verifies(&f[34..54], pseudo), "TCP with its pseudo-header");
+        let mut header_only = syn();
+        insert_checksums(&mut header_only, 1);
+        assert!(verifies(&header_only[14..34], 0));
+        assert_eq!(header_only[50..52], [0, 0], "TCP left alone");
+    }
 }

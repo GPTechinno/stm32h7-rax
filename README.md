@@ -68,7 +68,7 @@ picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffe
 | IWDG1 | the watchdog's counter on the 32 kHz LSI through its prescaler, reloads, window, unlock key; when it runs out (or a reload comes outside the window) `run_for` stops with `Event::WatchdogReset`, for the board to restart the chip |
 | FMC | registers kept, SDRAM controller never busy, commands recorded |
 | QUADSPI | indirect, memory-mapped and auto-polling modes; a serial NOR flash with the MT25Q commands (single or two chips in dual-flash mode), reporting programs without write enable, bits set back to 1, page wraps |
-| ETH | MAC registers, MDIO to the board's PHY, DMA with the normal descriptors (buffer 1), the FCS appended to received frames |
+| ETH | MAC registers, MDIO to the board's PHY, DMA with the normal descriptors (buffer 1), the checksums a TX descriptor asks the MAC to insert (CIC: the IPv4 header, TCP, UDP and ICMP over IPv4 and IPv6), the FCS appended to received frames |
 | LTDC | timings, two layers behind their shadow registers (reloaded at once or at the first line after the active area, from the PLL3 R pixel clock), the reload interrupt, the current position; the picture composed from the frame buffers (every pixel format, CLUT, constant and pixel alpha blending over the background) |
 | DSI host | wrapper regulator and PLL ready once enabled, the D-PHY in its stop state, generic packets to the board's device on the link (long packets from the payload FIFO, read answers to the payload read FIFO), whether video mode streams the LTDC |
 | Others | registers that keep what is written; the first access to each is logged with its PC |
