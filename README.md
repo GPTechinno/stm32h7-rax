@@ -4,9 +4,9 @@ STM32H7 SoC emulator in Rust. The Cortex-M7 is [rax](https://github.com/Georges7
 core (its `feat/cortex-m-blocks` branch, our additions not upstream yet: the Private Peripheral Bus as
 memory, the Floating-point Extension (FPv5-D16), the reset value of VTOR, the fast loop), around it the memory map and the peripheral models of the
 STM32H747's Cortex-M7 (RM0399). Board emulators build on it: they give it the external memories, the
-QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, the input pin levels, and see
-the GPIO outputs (told of each change), the internal flash, the Ethernet frames and the LTDC's
-picture.
+QSPI flash bytes, the PHY behind MDIO, the panel on the DSI link, the USB devices on the OTG FS port,
+the input pin levels, and see the GPIO outputs (told of each change), the internal flash, the
+Ethernet frames and the LTDC's picture.
 
 ## Building
 
@@ -69,6 +69,7 @@ picture from its frame buffers in memory; `rtt_read` reads a SEGGER RTT up buffe
 | FMC | registers kept, SDRAM controller never busy, commands recorded |
 | QUADSPI | indirect, memory-mapped and auto-polling modes; a serial NOR flash with the MT25Q commands (single or two chips in dual-flash mode), reporting programs without write enable, bits set back to 1, page wraps |
 | ETH | MAC registers, MDIO to the board's PHY, DMA with the normal descriptors (buffer 1), the checksums a TX descriptor asks the MAC to insert (CIC: the IPv4 header, TCP, UDP and ICMP over IPv4 and IPv6), the FCS appended to received frames |
+| USB2 OTG FS | host mode at full speed, as software drives it in slave mode, with the board's `UsbBus` on the root port (a device, or a hub and its devices): port connection, reset and enable (HPRT), frames and SOF, sixteen channels (control, bulk, interrupt) with HCCHAR, HCTSIZ, HCINT and HAINT; OUT packets from what software writes to a channel's FIFO, IN packets, the end of an IN transfer and an IN channel's halt as entries of the RX FIFO (GRXSTSR/GRXSTSP and the FIFO reads), raising XFRC or CHH once popped; NAKs (a non-periodic channel waits to be re-enabled, a periodic one halts; tried again at the next frame), STALL, no answer (TXERR), the data toggle (DTERR), the interrupt line; a transaction takes the time of its bytes at 12 Mbit/s |
 | LTDC | timings, two layers behind their shadow registers (reloaded at once or at the first line after the active area, from the PLL3 R pixel clock), the reload interrupt, the current position; the picture composed from the frame buffers (every pixel format, CLUT, constant and pixel alpha blending over the background) |
 | DSI host | wrapper regulator and PLL ready once enabled, the D-PHY in its stop state, generic packets to the board's device on the link (long packets from the payload FIFO, read answers to the payload read FIFO), whether video mode streams the LTDC |
 | Others | registers that keep what is written; the first access to each is logged with its PC |
@@ -79,4 +80,4 @@ Not modelled: the Cortex-M4 core, the flash's bank swapping, CRC unit and ECC, c
 maintenance has no effect), the MPU (stored, not enforced), the MDMA, BDMA and DMA2D, the DMA
 priorities, bursts and FIFO errors, the bus timing of the I2Cs and SPIs, the LTDC's line interrupt
 and color keying, the DSI host's adapted command mode and link timings, the other peripherals'
-behaviour.
+behaviour, the OTG's DMA, high speed, split transactions, isochronous transfers and device mode.

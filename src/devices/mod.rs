@@ -17,6 +17,7 @@ pub mod gpio;
 pub mod i2c;
 pub mod iwdg;
 pub mod ltdc;
+pub mod otg;
 pub mod quadspi;
 pub mod rcc;
 pub mod regfile;
@@ -42,6 +43,7 @@ use gpio::{Gpio, GpioWatcher};
 use i2c::I2c;
 use iwdg::Iwdg;
 use ltdc::Ltdc;
+use otg::Otg;
 use quadspi::{NorFlash, Quadspi};
 use rcc::{Pwr, Rcc};
 use regfile::RegFile;
@@ -143,6 +145,10 @@ const DMA2_BASE: u32 = 0x4002_0400;
 const DMAMUX1_BASE: u32 = 0x4002_0800;
 const DSI_BASE: u32 = 0x5000_0000;
 const LTDC_BASE: u32 = 0x5000_1000;
+/// USB2 OTG FS (the controller with the full-speed PHY).
+const OTG_FS_BASE: u32 = 0x4008_0000;
+const OTG_SIZE: u32 = 0x4_0000;
+pub const IRQ_OTG_FS: u16 = 101;
 const ETH_BASE: u32 = 0x4002_8000;
 const ETH_SIZE: u32 = 0x1400;
 const RNG_BASE: u32 = 0x4802_1800;
@@ -191,6 +197,8 @@ pub struct Peripherals {
     pub fmc: Fmc,
     pub quadspi: Quadspi,
     pub eth: Eth,
+    /// USB2 OTG FS, in host mode.
+    pub otg_fs: Otg,
     pub ltdc: Ltdc,
     pub dsi: Dsi,
     /// USART1 to UART8, indexed from 0: see [`Peripherals::usart`].
@@ -244,6 +252,7 @@ impl Peripherals {
             fmc: Fmc::new(),
             quadspi: Quadspi::new(qspi_flash),
             eth: Eth::new(),
+            otg_fs: Otg::new(),
             ltdc: Ltdc::new(),
             dsi: Dsi::new(),
             usarts: USARTS.iter().map(|_| Usart::new()).collect(),
@@ -296,6 +305,7 @@ impl Peripherals {
             new.card = old.card.take();
         }
         fresh.dcmi.sensor = self.dcmi.sensor.take();
+        fresh.otg_fs.bus = self.otg_fs.bus.take();
         fresh.dcmi.frame_time = self.dcmi.frame_time;
         for (new, old) in fresh.gpio.iter_mut().zip(&self.gpio) {
             new.input = old.input;
@@ -320,6 +330,7 @@ impl Peripherals {
         let iwdg = self.iwdg.update(now);
         let flash = self.flash.update(now);
         let dcmi = self.dcmi.update(now);
+        let otg = self.otg_fs.update(now);
         let mut adcs = Vec::new();
         for index in 0..3 {
             let clock = self.adc_clock(index);
@@ -345,6 +356,7 @@ impl Peripherals {
             .chain(usarts)
             .chain(adcs)
             .chain(dcmi)
+            .chain(otg)
             .min()
     }
 
@@ -389,6 +401,9 @@ impl Peripherals {
         }
         if self.adcs[2].irq() {
             lines.push(IRQ_ADC3);
+        }
+        if self.otg_fs.irq() {
+            lines.push(IRQ_OTG_FS);
         }
         if self.dcmi.irq() {
             lines.push(IRQ_DCMI);
@@ -694,6 +709,9 @@ impl Peripherals {
             return Some(self.sdmmcs[i].read(address & 0x3FF, size));
         }
         Some(match address {
+            a if (OTG_FS_BASE..OTG_FS_BASE + OTG_SIZE).contains(&a) => {
+                self.otg_fs.read(a - OTG_FS_BASE, size)
+            }
             a if (DCMI_BASE..DCMI_BASE + 0x400).contains(&a) => {
                 self.dcmi.read(a - DCMI_BASE, size, now)
             }
@@ -789,6 +807,9 @@ impl Peripherals {
             return true;
         }
         match address {
+            a if (OTG_FS_BASE..OTG_FS_BASE + OTG_SIZE).contains(&a) => {
+                self.otg_fs.write(a - OTG_FS_BASE, size, value, now)
+            }
             a if (DCMI_BASE..DCMI_BASE + 0x400).contains(&a) => {
                 self.dcmi.write(a - DCMI_BASE, size, value, now)
             }
