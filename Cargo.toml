@@ -10,7 +10,7 @@ keywords = ["stm32h7", "stm32", "emulator", "cortex-m"]
 categories = ["emulators", "embedded", "simulation"]
 
 [dependencies]
-# rax with its Cortex-M additions not upstream yet, from the `feat/cortex-m-blocks` branch of the fork;
-# a version replaces it once rax is on crates.io
-rax = { git = "https://github.com/Georges760/rax", branch = "feat/cortex-m-blocks", default-features = false }
+# rax with its Cortex-M additions not upstream yet, at a commit of the `feat/cortex-m-blocks`
+# branch of the fork; a version replaces it once rax is on crates.io
+rax = { git = "https://github.com/Georges760/rax", rev = "b7fdf494bef35db38313f8bcaf00686ce5b05325", default-features = false }
 goblin = "0.10"
