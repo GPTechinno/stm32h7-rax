@@ -344,6 +344,13 @@ impl Peripherals {
             }
             usarts.extend(usart.update(now));
         }
+        let mut spis = Vec::new();
+        for (index, spi) in self.spis.iter_mut().enumerate() {
+            if !spi.is_idle() {
+                spi.set_clock(self.rcc.spi_clock(index + 1));
+                spis.extend(spi.update(now));
+            }
+        }
         self.timers
             .iter_mut()
             .filter_map(|t| {
@@ -354,6 +361,7 @@ impl Peripherals {
             .chain(iwdg)
             .chain(flash)
             .chain(usarts)
+            .chain(spis)
             .chain(adcs)
             .chain(dcmi)
             .chain(otg)
@@ -618,9 +626,15 @@ impl Peripherals {
         &mut self.spis[n - 1]
     }
 
-    fn spi_index(address: u32) -> Option<usize> {
-        SPIS.iter()
-            .position(|&(base, ..)| (base..base + 0x400).contains(&address))
+    /// The SPI at `address`, its kernel clock set.
+    fn spi_at(&mut self, address: u32) -> Option<&mut Spi> {
+        let i = SPIS
+            .iter()
+            .position(|&(base, ..)| (base..base + 0x400).contains(&address))?;
+        let clock = self.rcc.spi_clock(i + 1);
+        let spi = &mut self.spis[i];
+        spi.set_clock(clock);
+        Some(spi)
     }
 
     /// I2C `n` (1 to 4).
@@ -702,8 +716,8 @@ impl Peripherals {
         if let Some(i) = Self::i2c_index(address) {
             return Some(self.i2cs[i].read(address & 0x3FF, size));
         }
-        if let Some(i) = Self::spi_index(address) {
-            return Some(self.spis[i].read(address & 0x3FF, size));
+        if let Some(spi) = self.spi_at(address) {
+            return Some(spi.read(address & 0x3FF, size, now));
         }
         if let Some(i) = Self::sdmmc_index(address) {
             return Some(self.sdmmcs[i].read(address & 0x3FF, size));
@@ -798,8 +812,8 @@ impl Peripherals {
             self.i2cs[i].write(address & 0x3FF, size, value);
             return true;
         }
-        if let Some(i) = Self::spi_index(address) {
-            self.spis[i].write(address & 0x3FF, size, value);
+        if let Some(spi) = self.spi_at(address) {
+            spi.write(address & 0x3FF, size, value, now);
             return true;
         }
         if let Some(i) = Self::sdmmc_index(address) {

@@ -14,12 +14,14 @@ const CR: u32 = 0x00;
 const CFGR: u32 = 0x10;
 const D1CFGR: u32 = 0x18;
 const D2CFGR: u32 = 0x1C;
+const D3CFGR: u32 = 0x20;
 const PLLCKSELR: u32 = 0x28;
 const PLLCFGR: u32 = 0x2C;
 const PLL1DIVR: u32 = 0x30;
 const PLL2DIVR: u32 = 0x38;
 const PLL3DIVR: u32 = 0x40;
 const D1CCIPR: u32 = 0x4C;
+const D2CCIP1R: u32 = 0x50;
 const D2CCIP2R: u32 = 0x54;
 const D3CCIPR: u32 = 0x58;
 const BDCR: u32 = 0x70;
@@ -346,6 +348,39 @@ impl Rcc {
         }
     }
 
+    /// The kernel clock of SPI `n` (1 to 6). SPI1-3: D2CCIP1R's SPI123SEL,
+    /// PLL1 Q, PLL2 P, PLL3 P, the I2S_CKIN pin (0 here) or `per_ck`.
+    /// SPI4/5: its SPI45SEL, and SPI6: D3CCIPR's SPI6SEL, each their APB
+    /// clock (APB2, APB4), PLL2 Q, PLL3 Q, HSI, CSI or HSE.
+    pub fn spi_clock(&self, n: usize) -> u64 {
+        let p_enabled = |n: u32| self.regs.get(PLLCFGR) & (1 << (16 + 3 * (n - 1))) != 0;
+        let (sel, apb) = match n {
+            1..=3 => {
+                return match (self.regs.get(D2CCIP1R) >> 12) & 7 {
+                    0 => self.pll_q(1),
+                    1 if p_enabled(2) => self.pll_p(2),
+                    2 if p_enabled(3) => self.pll_p(3),
+                    4 => self.per_clock(),
+                    _ => 0,
+                };
+            }
+            4 | 5 => ((self.regs.get(D2CCIP1R) >> 16) & 7, self.pclk(true)),
+            _ => (
+                (self.regs.get(D3CCIPR) >> 28) & 7,
+                self.hclk() / Self::apb_divisor(self.regs.get(D3CFGR) >> 4),
+            ),
+        };
+        match sel {
+            0 => apb,
+            1 => self.pll_q(2),
+            2 => self.pll_q(3),
+            3 => self.hsi(),
+            4 => CSI_HZ,
+            5 => self.hse_hz,
+            _ => 0,
+        }
+    }
+
     /// The ADCs' kernel clock, from D3CCIPR: PLL2 P, PLL3 R or `per_ck`.
     pub fn adc_kernel_clock(&self) -> u64 {
         match (self.regs.get(D3CCIPR) >> 16) & 3 {
@@ -481,6 +516,29 @@ mod tests {
         assert_ne!(pwr.read(PWR_CR3, 4) & (1 << 26), 0, "USB33RDY");
         modify_pwr(&mut pwr, PWR_CR3, &|cr3| cr3 & !(1 << 24));
         assert_eq!(pwr.read(PWR_CR3, 4) & (1 << 26), 0);
+    }
+
+    #[test]
+    fn the_spis_kernel_clocks_follow_their_selection() {
+        let mut rcc = Rcc::new(8_000_000);
+        // PLL1 at 480 MHz from the HSE, HCLK 240 MHz, APB2 and APB4 120 MHz
+        modify(&mut rcc, CR, |cr| cr | (1 << 16));
+        rcc.write(PLLCKSELR, 4, (1 << 4) | 2);
+        rcc.write(PLL1DIVR, 4, (1 << 9) | 119);
+        modify(&mut rcc, CR, |cr| cr | (1 << 24));
+        rcc.write(CFGR, 4, 3);
+        rcc.write(D1CFGR, 4, 8);
+        rcc.write(D2CFGR, 4, 4 << 8);
+        rcc.write(D3CFGR, 4, 4 << 4);
+        assert_eq!(rcc.spi_clock(4), 120_000_000, "SPI45SEL 0: APB2");
+        assert_eq!(rcc.spi_clock(6), 120_000_000, "SPI6SEL 0: APB4");
+        rcc.write(PLLCFGR, 4, 0);
+        assert_eq!(rcc.spi_clock(1), 0, "SPI123SEL 0: PLL1 Q, DIVQ1EN clear");
+        rcc.write(PLLCFGR, 4, 1 << 17);
+        assert_eq!(rcc.spi_clock(1), 960_000_000, "DIVQ1 /1");
+        rcc.write(D2CCIP1R, 4, (4 << 12) | (5 << 16));
+        assert_eq!(rcc.spi_clock(2), 64_000_000, "per_ck: HSI");
+        assert_eq!(rcc.spi_clock(5), 8_000_000, "HSE");
     }
 
     #[test]
