@@ -293,7 +293,7 @@ impl Peripherals {
             new.device = old.device.take();
         }
         for (new, old) in fresh.i2cs.iter_mut().zip(&mut self.i2cs) {
-            new.device = old.device.take();
+            new.devices = std::mem::take(&mut old.devices);
         }
         for (new, old) in fresh.spis.iter_mut().zip(&mut self.spis) {
             new.device = old.device.take();

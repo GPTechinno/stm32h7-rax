@@ -14,3 +14,5 @@ categories = ["emulators", "embedded", "simulation"]
 # branch of the fork; a version replaces it once rax is on crates.io
 rax = { git = "https://github.com/Georges760/rax", rev = "b7fdf494bef35db38313f8bcaf00686ce5b05325", default-features = false }
 goblin = "0.10"
+# the trait of the I2C devices on the buses, shared with the device models of driver crates
+i2c-target = "0.1"

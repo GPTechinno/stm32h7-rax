@@ -1,10 +1,12 @@
 //! I2C (RM0399 section 50), as a master, its bytes on the bus at once: the
-//! board's [`I2cDevice`] answers each of them when the firmware asks for it.
+//! board's [`I2cDevice`] at the address of the START answers each of them
+//! when the firmware asks for it.
 //!
 //! START (CR2) sends the 7-bit address SADD to read or write (RD_WRN); a
 //! NACK sets NACKF and a STOP follows (STOPF). Then NBYTES bytes: written
 //! from TXDR (TXIS asks for each, a NACK ends the transfer as above), or
-//! read into RXDR (RXNE, the next one read when RXDR is). After NBYTES,
+//! read into RXDR (RXNE, the next one read when RXDR is; the last one
+//! before a STOP or a repeated START not acknowledged). After NBYTES,
 //! RELOAD sets TCR for a new NBYTES, AUTOEND sends a STOP, else TC waits for
 //! a repeated START or a STOP from CR2. BUSY lasts from the START to the
 //! STOP; ICR clears the flags; clearing PE resets the transfer and the
@@ -14,6 +16,8 @@
 //!
 //! Not modelled: the bus timing (TIMINGR is kept), slave mode, 10-bit
 //! addresses, SMBus, arbitration and bus errors.
+
+use std::collections::BTreeMap;
 
 use super::regfile::{sub_read, sub_write};
 
@@ -57,18 +61,9 @@ const DIR: u32 = 1 << 16;
 /// TIMEOUT, ALERT.
 const CLEARABLE: u32 = 0x3F38;
 
-/// The devices on an I2C bus, seen from the master.
-pub trait I2cDevice: Send {
-    /// A START, or a repeated START, with the 7-bit `address`, to read or
-    /// write: whether a device acknowledges.
-    fn start(&mut self, address: u8, read: bool) -> bool;
-    /// A byte written: whether the device acknowledges it.
-    fn write(&mut self, byte: u8) -> bool;
-    /// A byte read from the device.
-    fn read(&mut self) -> u8;
-    /// A STOP.
-    fn stop(&mut self);
-}
+/// A device on an I2C bus, seen from the master: the trait of the
+/// `i2c-target` crate, which the device models of driver crates implement.
+pub use i2c_target::I2cTarget as I2cDevice;
 
 pub struct I2c {
     cr1: u32,
@@ -82,7 +77,10 @@ pub struct I2c {
     rxdr: u8,
     /// A transfer under way: reading, and the bytes left.
     transfer: Option<(bool, u32)>,
-    pub device: Option<Box<dyn I2cDevice>>,
+    /// The devices on the bus, by 7-bit address.
+    pub devices: BTreeMap<u8, Box<dyn I2cDevice>>,
+    /// The address of the last START, until the STOP.
+    addressed: Option<u8>,
 }
 
 impl Default for I2c {
@@ -103,8 +101,20 @@ impl I2c {
             flags: 0,
             rxdr: 0,
             transfer: None,
-            device: None,
+            devices: BTreeMap::new(),
+            addressed: None,
         }
+    }
+
+    /// Puts a device on the bus at a 7-bit address.
+    pub fn attach(&mut self, address: u8, device: Box<dyn I2cDevice>) {
+        self.devices.insert(address, device);
+    }
+
+    /// The device of the last START, if there is one at its address.
+    fn device(&mut self) -> Option<&mut Box<dyn I2cDevice>> {
+        let address = self.addressed?;
+        self.devices.get_mut(&address)
     }
 
     fn nbytes(&self) -> u32 {
@@ -142,7 +152,8 @@ impl I2c {
         let read = self.cr2 & RD_WRN != 0;
         self.flags &= !(TC | TCR | TXIS | NACKF | STOPF);
         self.flags |= BUSY;
-        let ack = self.device.as_mut().is_some_and(|d| d.start(address, read));
+        self.addressed = Some(address);
+        let ack = self.device().is_some_and(|d| d.start(read));
         if !ack {
             self.flags |= NACKF;
             self.stop();
@@ -169,7 +180,10 @@ impl I2c {
         }
         if read {
             if self.flags & RXNE == 0 {
-                self.rxdr = self.device.as_mut().map_or(0xFF, |d| d.read());
+                // The last byte before a STOP or a repeated START is not
+                // acknowledged; with RELOAD more follow.
+                let ack = left > 1 || self.cr2 & RELOAD != 0;
+                self.rxdr = self.device().map_or(0xFF, |d| d.read(ack));
                 self.flags |= RXNE;
                 self.transfer = Some((true, left - 1));
                 if left == 1 {
@@ -182,9 +196,10 @@ impl I2c {
     }
 
     fn stop(&mut self) {
-        if let Some(device) = self.device.as_mut() {
+        if let Some(device) = self.device() {
             device.stop();
         }
+        self.addressed = None;
         self.transfer = None;
         self.flags &= !(BUSY | TXIS | TC | TCR);
         self.flags |= STOPF;
@@ -265,7 +280,8 @@ impl I2c {
                     return;
                 }
                 self.flags &= !TXIS;
-                let ack = self.device.as_mut().is_some_and(|d| d.write(word(0) as u8));
+                let byte = word(0) as u8;
+                let ack = self.device().is_some_and(|d| d.write(byte));
                 if ack {
                     self.transfer = Some((false, left - 1));
                     self.next();
@@ -285,7 +301,7 @@ mod tests {
 
     use super::*;
 
-    /// An EEPROM at 0x50: a register address, then bytes from there.
+    /// An EEPROM: a register address, then bytes from there.
     struct Eeprom {
         log: Arc<Mutex<Vec<String>>>,
         memory: [u8; 256],
@@ -294,13 +310,10 @@ mod tests {
     }
 
     impl I2cDevice for Eeprom {
-        fn start(&mut self, address: u8, read: bool) -> bool {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("start {address:#x} {read}"));
+        fn start(&mut self, read: bool) -> bool {
+            self.log.lock().unwrap().push(format!("start {read}"));
             self.addressed = false;
-            address == 0x50
+            true
         }
         fn write(&mut self, byte: u8) -> bool {
             if self.addressed {
@@ -312,7 +325,10 @@ mod tests {
             }
             true
         }
-        fn read(&mut self) -> u8 {
+        fn read(&mut self, ack: bool) -> u8 {
+            if !ack {
+                self.log.lock().unwrap().push("nack".into());
+            }
             let byte = self.memory[self.pointer as usize];
             self.pointer = self.pointer.wrapping_add(1);
             byte
@@ -327,12 +343,13 @@ mod tests {
         let mut memory = [0; 256];
         memory[0x10..0x13].copy_from_slice(&[0xA, 0xB, 0xC]);
         let mut i2c = I2c::new();
-        i2c.device = Some(Box::new(Eeprom {
+        let eeprom = Eeprom {
             log: log.clone(),
             memory,
             pointer: 0,
             addressed: false,
-        }));
+        };
+        i2c.attach(0x50, Box::new(eeprom));
         i2c.write(CR1, 4, PE);
         (i2c, log)
     }
@@ -354,10 +371,8 @@ mod tests {
         i2c.write(ICR, 4, NACKF | STOPF);
         i2c.write(CR2, 4, cr2(0x50, false, 0, true));
         assert_eq!(i2c.read(ISR, 4) & (NACKF | STOPF), STOPF);
-        assert_eq!(
-            *log.lock().unwrap(),
-            ["start 0x51 false", "stop", "start 0x50 false", "stop"]
-        );
+        // nothing at 0x51
+        assert_eq!(*log.lock().unwrap(), ["start false", "stop"]);
     }
 
     #[test]
@@ -377,9 +392,10 @@ mod tests {
         }
         assert_eq!(bytes, [0xA, 0xB, 0xC]);
         assert_eq!(i2c.read(ISR, 4) & (RXNE | STOPF | BUSY), STOPF);
+        // the last byte not acknowledged
         assert_eq!(
             *log.lock().unwrap(),
-            ["start 0x50 false", "start 0x50 true", "stop"]
+            ["start false", "start true", "nack", "stop"]
         );
     }
 

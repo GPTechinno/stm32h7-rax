@@ -264,6 +264,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "i2c-target"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b8fdc90d8a6d1e501d9a5b771b7d1ca94ca53f45cf7706ccea433198da094b8"
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -587,6 +593,7 @@ name = "stm32h7-rax"
 version = "0.1.0"
 dependencies = [
  "goblin",
+ "i2c-target",
  "rax",
 ]
 
